@@ -27,6 +27,7 @@ final class AppModel {
     var guestStats: GuestSSH.GuestStats?
     var guestLima0IP: String?
     private var fetchingGuestOSInfo = false
+    private var recheckingLocalDNS = false
     private var fetchingGuestDiskUsage = false
 
     var clusters: [KindCluster] = []
@@ -559,6 +560,7 @@ final class AppModel {
         // isn't changing. Both no-op immediately once nothing is missing.
         refreshCreationTimes()
         refreshClusterLabels()
+        await recheckLocalDNSIfDown()
 
         // VM steady; check whether the cluster set changed out from under us.
         guard let latest = try? await MarinaCLI.listClusters() else { return }
@@ -651,6 +653,28 @@ final class AppModel {
             rootDisk: disks.root,
             imageDisk: disks.image
         )
+    }
+
+    /// The DNS server's state comes from `marina status`, which only runs on
+    /// `refreshAll()`. That runs when the VM turns Running — but Lima reports
+    /// Running as soon as the guest boots, and `marina up` starts the DNS
+    /// containers near its end, so the first read says "not running" and
+    /// nothing would read it again. Re-read status from the poll loop while
+    /// the server is reported down; it settles after one good answer.
+    private func recheckLocalDNSIfDown() async {
+        guard !recheckingLocalDNS,
+              let dns = localDNS, dns.enabled, dns.serverRunning != true
+        else { return }
+        recheckingLocalDNS = true
+        defer { recheckingLocalDNS = false }
+        guard let status = try? await MarinaCLI.status() else { return }
+        localDNS = status.dns
+        hostMounts = status.mounts
+        // Both depend on the server being up; their first run saw it down.
+        if status.dns?.serverRunning == true {
+            checkSystemResolver()
+            await refreshDNSRecords()
+        }
     }
 
     /// Kernel and distro come from the full `stats()` call, which only runs on
