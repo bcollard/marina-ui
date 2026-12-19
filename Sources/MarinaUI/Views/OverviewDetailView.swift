@@ -11,6 +11,7 @@ struct OverviewDetailView: View {
     @State private var showDeleteAllConfirm = false
     @State private var groupPendingRemoval: ContainerGroup?
     @State private var fleetPendingDeletion: ClusterGroup?
+    @State private var containersPendingRemoval: [DockerContainer]?
 
     private var clustersHeaderTrailing: AnyView {
         AnyView(
@@ -93,6 +94,7 @@ struct OverviewDetailView: View {
             Text("This force-removes every container in the stack, running or not. This cannot be undone.")
         }
         .fleetDeletionDialog(model: model, pending: $fleetPendingDeletion)
+        .containerRemovalDialog(model: model, pending: $containersPendingRemoval)
     }
 
     // MARK: - Hero
@@ -294,6 +296,16 @@ struct OverviewDetailView: View {
                         if model.containersLoading {
                             ProgressView().controlSize(.mini)
                         }
+                        if !model.stoppedUnmanagedContainers.isEmpty {
+                            Button(role: .destructive) {
+                                containersPendingRemoval = model.stoppedUnmanagedContainers
+                            } label: {
+                                Label("Remove stopped (\(model.stoppedUnmanagedContainers.count))", systemImage: "trash")
+                            }
+                            .controlSize(.small)
+                            .disabled(model.inFlightAction != nil)
+                            .help("docker rm every stopped container listed here — never marina's own")
+                        }
                         Button {
                             Task { await model.refreshContainers() }
                         } label: {
@@ -329,6 +341,14 @@ struct OverviewDetailView: View {
                                 ForEach(group.containers) { c in
                                     ContainerCard(container: c) {
                                         model.selection = .container(id: c.id)
+                                    }
+                                    .contextMenu {
+                                        if !c.isRunning {
+                                            Button("Remove Container…", role: .destructive) {
+                                                containersPendingRemoval = [c]
+                                            }
+                                            .disabled(model.inFlightAction != nil)
+                                        }
                                     }
                                 }
                             }

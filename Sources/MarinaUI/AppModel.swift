@@ -1452,8 +1452,8 @@ final class AppModel {
         }
     }
 
-    /// Start/stop/restart a container in the guest. Deliberately no `docker rm`:
-    /// removal is unrecoverable and these containers aren't marina's to destroy.
+    /// Start/stop/restart a container in the guest. Removal is
+    /// `removeStoppedContainers`: stopped containers only, behind a confirmation.
     func performContainerAction(_ action: ContainerAction, on container: DockerContainer) async {
         guard let docker, inFlightAction == nil else { return }
         let label = "\(action.verb) container \(container.name)"
@@ -1473,6 +1473,39 @@ final class AppModel {
         }
         appendLog(scope: .container(container.id), label: label, text: text)
         await refreshContainers()
+    }
+
+    /// Stopped containers among the ones marina doesn't manage — what the
+    /// "Remove stopped" button clears. Never includes kind nodes, mirrors or
+    /// the DNS server: those are filtered out of `unmanagedContainers`.
+    var stoppedUnmanagedContainers: [DockerContainer] {
+        unmanagedContainers.filter { !$0.isRunning }
+    }
+
+    /// `docker rm` (no `-f`) on stopped containers. Running ones are dropped
+    /// here and docker refuses them anyway, so nothing running is ever stopped
+    /// by this. The views confirm first: removal cannot be undone.
+    func removeStoppedContainers(_ targets: [DockerContainer]) async {
+        let stopped = targets.filter { !$0.isRunning }
+        guard let docker, inFlightAction == nil, !stopped.isEmpty else { return }
+        let label = stopped.count == 1
+            ? "Removing container \(stopped[0].name)"
+            : "Removing \(stopped.count) stopped containers"
+        let scope: LogScope = stopped.count == 1 ? .container(stopped[0].id) : .general
+        inFlightAction = label
+        defer { inFlightAction = nil }
+        let text: String
+        do {
+            let out = try await docker.removeStopped(ids: stopped.map(\.id))
+            text = "\(label) — ok\n\(out)"
+        } catch {
+            text = "\(label) failed: \(error.localizedDescription)"
+        }
+        appendLog(scope: scope, label: label, text: text)
+        await refreshContainers()
+        if case .container(let id) = selection, !containers.contains(where: { $0.id == id }) {
+            selection = nil
+        }
     }
 
     /// Start/stop every container in a compose stack as one docker call.

@@ -11,6 +11,7 @@ struct SidebarView: View {
     @State private var containersExpanded = true
     @State private var groupPendingRemoval: ContainerGroup?
     @State private var fleetPendingDeletion: ClusterGroup?
+    @State private var containersPendingRemoval: [DockerContainer]?
 
     var body: some View {
         List(selection: $model.selection) {
@@ -141,6 +142,21 @@ struct SidebarView: View {
                             ForEach(group.containers) { c in
                                 ContainerRow(container: c, indented: !group.isStandalone)
                                     .tag(SidebarSelection.container(id: c.id))
+                                    .contextMenu {
+                                        if !c.isRunning {
+                                            Button("Remove Container…", role: .destructive) {
+                                                containersPendingRemoval = [c]
+                                            }
+                                            .disabled(model.inFlightAction != nil)
+                                        }
+                                        let stopped = model.stoppedUnmanagedContainers
+                                        if stopped.count > 1 {
+                                            Button("Remove All Stopped Containers (\(stopped.count))…", role: .destructive) {
+                                                containersPendingRemoval = stopped
+                                            }
+                                            .disabled(model.inFlightAction != nil)
+                                        }
+                                    }
                             }
                         }
                     }
@@ -213,6 +229,7 @@ struct SidebarView: View {
             Text("This force-removes every container in the stack, running or not. This cannot be undone.")
         }
         .fleetDeletionDialog(model: model, pending: $fleetPendingDeletion)
+        .containerRemovalDialog(model: model, pending: $containersPendingRemoval)
     }
 
     /// One line in the sidebar footer. The icon sits in a fixed-width slot so
