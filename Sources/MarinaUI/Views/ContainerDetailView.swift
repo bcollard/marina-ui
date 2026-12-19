@@ -10,6 +10,7 @@ struct ContainerDetailView: View {
 
     @State private var logLines = 200
     @State private var showLogViewer = false
+    @State private var pendingRemoval: [DockerContainer]?
 
     /// Published ports are reachable from macOS at the VM's lima0 address.
     /// Lima additionally mirrors them onto 127.0.0.1, but marina's
@@ -126,9 +127,17 @@ struct ContainerDetailView: View {
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+                Button(role: .destructive) {
+                    pendingRemoval = [container]
+                } label: {
+                    Label("Remove", systemImage: "trash")
+                }
+                .controlSize(.small)
+                .help("docker rm — cannot be undone")
             }
         }
         .disabled(model.inFlightAction != nil)
+        .containerRemovalDialog(model: model, pending: $pendingRemoval)
     }
 
     // MARK: - Cards

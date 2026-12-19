@@ -11,7 +11,7 @@ struct ClusterDetailView: View {
     @State private var confirmAttach = false
     @State private var confirmCAAttach = false
 
-    enum Tab: Hashable { case info, workloads, services, metrics }
+    enum Tab: Hashable { case info, workloads, config, services, metrics }
 
     private var detail: AppModel.ClusterDetail? {
         if model.clusterDetail?.cluster.name == cluster.name {
@@ -33,11 +33,12 @@ struct ClusterDetailView: View {
                 Picker("", selection: $tab) {
                     Label("Overview", systemImage: "info.circle").tag(Tab.info)
                     Label("Workloads", systemImage: "square.stack.3d.down.right").tag(Tab.workloads)
+                    Label("Config", systemImage: "doc.text.magnifyingglass").tag(Tab.config)
                     Label("Services", systemImage: "network").tag(Tab.services)
                     Label("Metrics", systemImage: "chart.xyaxis.line").tag(Tab.metrics)
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 560, alignment: .leading)
+                .frame(maxWidth: 660, alignment: .leading)
                 .padding(.top, 10)
             }
             .padding(.horizontal, 20)
@@ -61,6 +62,8 @@ struct ClusterDetailView: View {
                         kubeconfigCard
                     case .workloads:
                         WorkloadsTabView(cluster: cluster)
+                    case .config:
+                        ConfigTabView(cluster: cluster)
                     case .services:
                         ServicesTabView(
                             model: model,

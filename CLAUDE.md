@@ -58,6 +58,7 @@ marina-ui/
 │   │   ├── LocalDNS.swift              # dns list records, ca status, wildcard coverage, name resolution, ExternalDNS state, IPv4 CIDR
 │   │   ├── DockerContainer.swift       # guest container, compose membership, classification
 │   │   ├── FleetDescription.swift      # decodes `marina fleet describe -o json` (options, live addons, manifest — marina 0.3.10+)
+│   │   ├── ConfigObjects.swift         # ConfigMap/Secret flattened for the Config tab (Secret values base64-decoded, binary kept as base64)
 │   │   ├── Workloads.swift             # Workload (deploy/sts/ds/job/cronjob/rs, one type), WorkloadPod, WorkloadSnapshot (owner chains)
 │   │   └── SidebarSelection.swift      # enum: .cluster(name) | .fleet(name) | .mirror(name) | .container(id) | nil
 │   ├── Services/
@@ -79,8 +80,10 @@ marina-ui/
 │   │   ├── RootView.swift              # NavigationSplitView dispatcher
 │   │   ├── SidebarView.swift           # VM card + clusters + mirrors + containers sections
 │   │   ├── OverviewDetailView.swift    # home dashboard with cluster/mirror/container cards + VM charts
-│   │   ├── ClusterDetailView.swift     # Overview / Workloads / Services / Metrics tab picker
+│   │   ├── ClusterDetailView.swift     # Overview / Workloads / Config / Services / Metrics tab picker
 │   │   ├── WorkloadsTabView.swift      # workloads → pods, live 5 s refresh, logs, rollout restart, delete pod
+│   │   ├── ConfigTabView.swift         # ConfigMaps + Secrets: kind/namespace/name filters, secrets masked until revealed, Expand for values >64 chars or multi-line
+│   │   ├── ContainerRemovalDialog.swift # shared `docker rm` (no -f) confirmation for stopped containers (detail, sidebar, overview)
 │   │   ├── PodLogsView.swift           # log viewer: pod container, workload (-l --prefix) or Docker container
 │   │   ├── FleetDetailView.swift       # fleet: members, options, addons, status, manifest YAML
 │   │   ├── UpdateBanner.swift          # overview "new version" cards + Settings › About › Updates section

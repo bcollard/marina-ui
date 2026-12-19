@@ -104,6 +104,12 @@ struct DockerClient: Sendable {
     func stop(id: String) async throws -> String { try await guest.run("docker stop \(id)") }
     func restart(id: String) async throws -> String { try await guest.run("docker restart \(id)") }
 
+    /// `docker rm` without `-f`: docker itself refuses a running container, so
+    /// a stale list can never turn this into a stop + remove.
+    func removeStopped(ids: [String]) async throws -> String {
+        try await guest.run("docker rm \(ids.joined(separator: " "))")
+    }
+
     /// Start/stop every container of a compose stack in one round-trip.
     ///
     /// Deliberately `docker start`/`stop` on the specific ids rather than the

@@ -111,6 +111,14 @@ struct KubeClient: Sendable {
         try await getList("pods", as: WorkloadPod.self, allNamespaces: true)
     }
 
+    // MARK: - Config tab
+
+    /// Every ConfigMap and Secret in the cluster, one kubectl call.
+    func listConfigObjects() async throws -> [ConfigObject] {
+        try await getList("configmaps,secrets", as: RawConfigObject.self, allNamespaces: true)
+            .compactMap(\.flattened)
+    }
+
     struct LogOptions: Sendable, Hashable {
         var tail: Int = 500
         var timestamps: Bool = false
