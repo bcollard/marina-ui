@@ -25,6 +25,22 @@ struct Helm: Sendable {
         return try await ProcessRunner.run("helm", installArgs)
     }
 
+    /// cert-manager release the one-click install pins (upstream's latest when
+    /// this build was cut).
+    static let certManagerVersion = "v1.22.0"
+
+    /// Install cert-manager (with its CRDs) from upstream's OCI chart.
+    func installCertManager() async throws -> ProcessResult {
+        try await ProcessRunner.run("helm", [
+            "install", "cert-manager", "oci://quay.io/jetstack/charts/cert-manager",
+            "--version", Self.certManagerVersion,
+            "-n", "cert-manager", "--create-namespace",
+            "--set", "crds.enabled=true",
+            "--kubeconfig", kubeconfigPath,
+            "--wait", "--timeout", "300s",
+        ])
+    }
+
     /// Uninstall metrics-server release. Returns process result for logging.
     func uninstallMetricsServer() async throws -> ProcessResult {
         try await ProcessRunner.run("helm", [

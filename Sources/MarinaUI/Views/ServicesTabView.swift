@@ -8,8 +8,9 @@ struct ServicesTabView: View {
     let cluster: KindCluster
     let services: [KubeService]
     let bridgeCIDR: String?
-    /// Switches to the Overview tab, where the Service TLS section is.
+    /// Switches to the Overview tab (cluster certificate, cert-manager).
     var openOverview: () -> Void = {}
+    @State private var showRecipes = false
 
     private var loadBalancers: [KubeService] { services.filter(\.isLoadBalancer) }
 
@@ -37,6 +38,13 @@ struct ServicesTabView: View {
                 }
                 ForEach(namespaces, id: \.name) { ns in
                     namespaceSection(ns.name, ns.services)
+                }
+                if model.localCA?.enabled == true, let zone = model.dnsZone(for: cluster.name) {
+                    DisclosureGroup(isExpanded: $showRecipes) {
+                        recipes(zone: zone).padding(.top, 6)
+                    } label: {
+                        Text("Serve a Service over HTTPS").font(.callout)
+                    }
                 }
             }
         }
@@ -87,6 +95,70 @@ struct ServicesTabView: View {
 
     private func columnHeader(_ title: String) -> some View {
         Text(title).font(.caption).foregroundStyle(.tertiary)
+    }
+
+    /// Copy-ready YAML, for the first Service no certificate covers.
+    private func recipes(zone: String) -> some View {
+        let svc = loadBalancers.first { s in
+            !model.dnsNames(for: s, in: cluster.name).contains { model.wildcardCoverage(for: $0.name, in: cluster.name) != nil }
+        } ?? loadBalancers[0]
+        let ns = svc.metadata.namespace ?? "default"
+        let host = model.aliasName(for: svc, in: cluster.name) ?? "\(svc.metadata.name)-\(ns).\(zone)"
+        let port = (svc.spec.ports ?? []).first { $0.protocolValue.uppercased() == "TCP" }?.port ?? 80
+        let auto = model.automaticName(for: svc, in: cluster.name) ?? "\(svc.metadata.name).\(ns).\(zone)"
+        let certManager: String = {
+            switch model.clusterDetail?.certManager {
+            case .ready: return "cert-manager and the marina-ca ClusterIssuer are installed."
+            case .noIssuer: return "cert-manager is installed; create the marina-ca ClusterIssuer from the Overview tab."
+            default: return "Needs cert-manager: install it from the Overview tab (one click)."
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("marina issues the certificate; the pod, or an ingress controller, serves TLS with it. Examples for \(ns)/\(svc.metadata.name):")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            RecipeView(
+                title: "Ingress with the cluster wildcard (\(host))",
+                note: "Needs an ingress controller, and the Secret marina-wildcard-tls in \(ns) (Copy to namespace, in the Overview tab). The host resolves once it has a DNS name: on the controller's Service (annotation), or with network.dns.ingress: true.",
+                yaml: """
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: \(svc.metadata.name)
+                  namespace: \(ns)
+                spec:
+                  tls:
+                    - hosts: [\(host)]
+                      secretName: marina-wildcard-tls
+                  rules:
+                    - host: \(host)
+                      http:
+                        paths:
+                          - path: /
+                            pathType: Prefix
+                            backend:
+                              service:
+                                name: \(svc.metadata.name)
+                                port:
+                                  number: \(port)
+                """)
+            RecipeView(
+                title: "cert-manager Certificate for the automatic name (\(auto))",
+                note: "\(certManager) The pod mounts Secret \(svc.metadata.name)-tls.",
+                yaml: """
+                apiVersion: cert-manager.io/v1
+                kind: Certificate
+                metadata:
+                  name: \(svc.metadata.name)-tls
+                  namespace: \(ns)
+                spec:
+                  secretName: \(svc.metadata.name)-tls
+                  dnsNames: [\(auto)]
+                  issuerRef:
+                    kind: ClusterIssuer
+                    name: marina-ca
+                """)
+        }
     }
 }
 
@@ -236,11 +308,21 @@ private struct ServiceRow: View {
                 Label("Not covered", systemImage: "lock.slash")
                     .font(.caption)
                     .foregroundStyle(.orange)
-                Button("Fix in Overview", action: openOverview)
-                    .buttonStyle(.link)
-                    .font(.caption)
+                if model.localCA?.cluster(cluster.name) == nil {
+                    Button("Issue the wildcard", action: openOverview)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .help("This cluster has no wildcard certificate yet: issue it from the Overview tab.")
+                } else if let name = model.suggestedTLSName(for: service, in: cluster.name), !ips.isEmpty {
+                    let zone = model.dnsZone(for: cluster.name) ?? ""
+                    Button("Add \(name.hasSuffix("." + zone) ? String(name.dropLast(zone.count + 1)) : name)") {
+                        Task { await model.addHostname(name, to: service, in: cluster) }
+                    }
+                    .controlSize(.small)
+                    .disabled(model.inFlightAction != nil || model.clusterDetail?.externalDNS == .missing)
+                    .help("Adds \(name) to the Service's external-dns.kubernetes.io/hostname annotation. ExternalDNS publishes it within ~15 s; the cluster wildcard covers it.")
+                }
             }
-            .help("No name of this Service is covered by the cluster wildcard. The Service TLS section in the Overview tab adds an alias or explains cert-manager.")
         }
     }
 
