@@ -69,8 +69,7 @@ struct WorkloadsTabView: View {
             if !loaded && loading {
                 ProgressView("Reading workloads…")
             } else {
-                summary
-                workloadsCard
+                if !visibleWorkloads.isEmpty || visibleOrphans.isEmpty { workloadsCard }
                 if !visibleOrphans.isEmpty { orphansCard }
             }
         }
@@ -120,6 +119,7 @@ struct WorkloadsTabView: View {
             Toggle("System namespaces", isOn: $showSystem)
                 .toggleStyle(.checkbox)
                 .help("kube-system, metallb-system, external-dns, local-path-storage…")
+            summary
             Spacer()
             Toggle(isOn: $live) {
                 Label("Live", systemImage: live ? "dot.radiowaves.left.and.right" : "pause.circle")
@@ -144,16 +144,18 @@ struct WorkloadsTabView: View {
         let pods = ws.flatMap { snapshot.podsByWorkload[$0.id] ?? [] } + visibleOrphans
         let unhealthy = pods.filter { !$0.healthy }.count
         let restarts = pods.reduce(0) { $0 + $1.restarts }
-        return HStack(spacing: 8) {
-            ForEach(Workload.listedKinds, id: \.self) { k in
-                if let n = byKind[k]?.count { pill(plural(k, n), "\(n)") }
-            }
-            Spacer()
-            pill("pods", "\(pods.count)")
-            if unhealthy > 0 { pill("not running", "\(unhealthy)", color: .orange) }
-            if restarts > 0 { pill("restarts", "\(restarts)", color: .orange) }
+        var parts: [Text] = Workload.listedKinds.compactMap { k in
+            byKind[k].map { Text("\($0.count) \(plural(k, $0.count))") }
         }
-        .font(.callout)
+        parts.append(Text("\(pods.count) \(pods.count == 1 ? "pod" : "pods")"))
+        if unhealthy > 0 { parts.append(Text("\(unhealthy) not running").foregroundColor(.orange)) }
+        if restarts > 0 { parts.append(Text("\(restarts) restart\(restarts == 1 ? "" : "s")").foregroundColor(.orange)) }
+        var line: [Text] = []
+        for (i, p) in parts.enumerated() {
+            if i > 0 { line.append(Text(" · ").foregroundColor(.secondary)) }
+            line.append(p)
+        }
+        return joined(line).font(.callout).foregroundStyle(.secondary)
     }
 
     private func plural(_ kind: String, _ n: Int) -> String {
@@ -250,31 +252,51 @@ struct WorkloadsTabView: View {
         .padding(.vertical, 5)
     }
 
-    private func podsList(_ pods: [WorkloadPod]) -> some View {
+    private func podsList(_ pods: [WorkloadPod], showNamespace: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
+            if !pods.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Pod").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Status").frame(width: 110, alignment: .leading)
+                    Text("Ready").frame(width: 44, alignment: .leading)
+                    Text("Restarts").frame(width: 56, alignment: .leading)
+                    Text("Node").frame(width: 150, alignment: .leading)
+                    Color.clear.frame(width: 52)
+                }
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.vertical, 3)
+            }
             if pods.isEmpty {
                 Text("No pods.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
             }
-            ForEach(pods.sorted { $0.metadata.name < $1.metadata.name }) { p in
-                podRow(p)
+            ForEach(pods.sorted { ($0.namespace, $0.metadata.name) < ($1.namespace, $1.metadata.name) }) { p in
+                podRow(p, showNamespace: showNamespace)
             }
         }
     }
 
-    private func podRow(_ p: WorkloadPod) -> some View {
+    private func podRow(_ p: WorkloadPod, showNamespace: Bool = false) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "cube").font(.caption2).foregroundStyle(.secondary)
-            Text(p.metadata.name).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+            HStack(spacing: 6) {
+                Circle().fill(p.healthy ? Color.green : Color.orange).frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.metadata.name).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled)
+                    if showNamespace {
+                        Text(p.namespace).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text(p.displayStatus)
                 .font(.caption)
                 .foregroundStyle(p.healthy ? Color.secondary : Color.orange)
-                .frame(width: 120, alignment: .leading)
-            Text(p.readyText).font(.caption.monospacedDigit()).frame(width: 40, alignment: .leading)
-            Text(p.restarts > 0 ? "↻ \(p.restarts)" : "")
-                .font(.caption.monospacedDigit()).foregroundStyle(.orange)
-                .frame(width: 44, alignment: .leading)
+                .frame(width: 110, alignment: .leading)
+            Text(p.readyText).font(.caption.monospacedDigit()).frame(width: 44, alignment: .leading)
+            Text(p.restarts > 0 ? "↻ \(p.restarts)" : "0")
+                .font(.caption.monospacedDigit()).foregroundStyle(p.restarts > 0 ? Color.orange : Color.secondary)
+                .frame(width: 56, alignment: .leading)
                 .help("Container restarts")
             Text(p.spec?.nodeName ?? "").font(.caption2).foregroundStyle(.tertiary)
                 .lineLimit(1).frame(width: 150, alignment: .leading)
@@ -297,6 +319,7 @@ struct WorkloadsTabView: View {
                     .fixedSize()
             }
             .buttonStyle(.borderless)
+            .frame(width: 52, alignment: .trailing)
         }
         .padding(.vertical, 3)
     }
@@ -306,8 +329,11 @@ struct WorkloadsTabView: View {
     }
 
     private var orphansCard: some View {
-        GroupBox("Other pods (static, bare)") {
-            podsList(visibleOrphans).padding(4)
+        GroupBox {
+            podsList(visibleOrphans, showNamespace: true).padding(4)
+        } label: {
+            Text("Pods without a controller")
+                .help("Pods no Deployment, StatefulSet, DaemonSet or Job manages: created with kubectl run, or static pods. Deleting one does not bring it back.")
         }
     }
 

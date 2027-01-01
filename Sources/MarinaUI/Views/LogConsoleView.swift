@@ -112,3 +112,55 @@ enum LogColorizer {
         return nil
     }
 }
+
+/// The "Last action" log, collapsed by default to one line: what ran and how it
+/// ended. Expands to the full output.
+struct ActionLogView: View {
+    let text: String
+    var maxHeight: CGFloat? = 200
+    @State private var expanded = false
+
+    private var firstLine: String {
+        text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+    }
+
+    /// `… — exit 0` is a success; another exit code or "failed" is not.
+    private var failed: Bool {
+        if firstLine.contains(" failed:") { return true }
+        if let r = firstLine.range(of: "exit ", options: .backwards) {
+            return firstLine[r.upperBound...].trimmingCharacters(in: .whitespaces) != "0"
+        }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                    Image(systemName: failed ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(failed ? Color.red : Color.green)
+                        .imageScale(.small)
+                    Text("Last action").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(verbatim: firstLine)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(expanded ? "Hide the output" : "Show the output")
+            if expanded {
+                LogConsoleView(title: "Output", text: text, maxHeight: maxHeight)
+            }
+        }
+    }
+}
