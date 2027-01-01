@@ -67,6 +67,25 @@ func joined(_ parts: [Text]) -> Text {
     parts.reduce(Text(verbatim: "")) { Text("\($0)\($1)") }
 }
 
+/// A zone, colored like names: `*.` (or nothing), the cluster or fleet part,
+/// then the domain. `*.bco1.demo.internal`.
+struct ZoneName: View {
+    let zone: String
+    let domain: String
+    var wildcard = true
+    var font: Font = .system(.callout, design: .monospaced)
+
+    var body: some View {
+        let owner = zone.hasSuffix("." + domain) ? String(zone.dropLast(domain.count + 1)) : zone
+        return joined([
+            Text(verbatim: wildcard ? "*." : "").foregroundColor(NamePartColor.domain),
+            Text(verbatim: owner).foregroundColor(NamePartColor.cluster),
+            Text(verbatim: owner == zone ? "" : ".\(domain)").foregroundColor(NamePartColor.domain),
+        ])
+        .font(font)
+    }
+}
+
 /// The key to the colors: service.namespace.cluster.domain.
 struct NamePartsLegend: View {
     var body: some View {

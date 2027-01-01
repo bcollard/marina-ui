@@ -1510,6 +1510,21 @@ final class AppModel {
         }
     }
 
+    /// Install cert-manager with Helm, then `marina ca attach`, which creates
+    /// the marina-ca ClusterIssuer once cert-manager answers. The view confirms
+    /// first: ca attach restarts the nodes' containerd.
+    func installCertManager(for cluster: KindCluster) async {
+        guard inFlightAction == nil else { return }
+        await runAction("Installing cert-manager on \(cluster.name)", scope: .cluster(cluster.name)) {
+            let helm = try await Helm(kubeconfigPath: cluster.kubeconfigPath).installCertManager()
+            guard helm.ok else { return helm }
+            let attach = try await MarinaCLI.caAttach(cluster: cluster.name)
+            return ProcessResult(exitCode: attach.exitCode,
+                                 stdout: helm.stdout + "\n── marina ca attach ──\n" + attach.stdout,
+                                 stderr: helm.stderr + attach.stderr)
+        }
+    }
+
     func uninstallMetricsServer(for cluster: KindCluster) async {
         await runAction("Uninstalling metrics-server on \(cluster.name)", scope: .metrics(cluster.name)) {
             try await Helm(kubeconfigPath: cluster.kubeconfigPath).uninstallMetricsServer()

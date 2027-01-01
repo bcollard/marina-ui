@@ -10,7 +10,7 @@ struct ClusterDetailView: View {
     @State private var labelError: String?
     @State private var confirmAttach = false
     @State private var confirmCAAttach = false
-    @State private var showRecipes = false
+    @State private var confirmCertManager = false
 
     enum Tab: Hashable { case info, workloads, config, services, metrics }
 
@@ -55,12 +55,10 @@ struct ClusterDetailView: View {
                     }
                     switch tab {
                     case .info:
-                        podsCard
-                        nodesCard
-                        accessCard
+                        summaryCards
                         if let zone = model.dnsZone(for: cluster.name) {
                             if let ca = model.localCA, ca.enabled {
-                                serviceTLSCard(ca, zone: zone)
+                                clusterTLSCard(ca, zone: zone)
                             }
                             localDNSCard(zone: zone)
                         }
@@ -205,27 +203,6 @@ struct ClusterDetailView: View {
             return "Installed and ready in kube-system."
         }
         return "Not installed. Required for `kubectl top` and HPA."
-    }
-
-    // MARK: - Nodes
-
-    private var nodesCard: some View {
-        GroupBox("Nodes") {
-            if let nodes = detail?.nodes, !nodes.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(nodes) { n in
-                        nodeRow(n)
-                        if n.id != nodes.last?.id { Divider() }
-                    }
-                }
-                .padding(.vertical, 2)
-            } else {
-                Text(detail?.loading == true ? "Loading…" : "No nodes.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-            }
-        }
     }
 
     // MARK: - Labels
@@ -422,64 +399,6 @@ struct ClusterDetailView: View {
         .padding(.horizontal, 4)
     }
 
-    // MARK: - Pods
-
-    private var podsCard: some View {
-        GroupBox("Pods") {
-            if let pods = detail?.pods, !pods.isEmpty {
-                let byPhase = Dictionary(grouping: pods) { $0.status.phase ?? "Unknown" }
-                let byNs = Dictionary(grouping: pods) { $0.metadata.namespace ?? "default" }
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        ForEach(byPhase.keys.sorted(), id: \.self) { phase in
-                            statPill(phase, "\(byPhase[phase]?.count ?? 0)",
-                                     color: phaseColor(phase))
-                        }
-                        Spacer()
-                        Text("\(pods.count) pods total")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Divider()
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Namespace")
-                            Spacer()
-                            Text("Pods")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        ForEach(byNs.keys.sorted(), id: \.self) { ns in
-                            HStack {
-                                Text(ns).font(.callout.monospaced())
-                                Spacer()
-                                Text("\(byNs[ns]?.count ?? 0)")
-                                    .font(.callout.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                .padding(4)
-            } else {
-                Text(detail?.loading == true ? "Loading…" : "No pods.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-            }
-        }
-    }
-
-    private func phaseColor(_ phase: String) -> Color {
-        switch phase {
-        case "Running": return .green
-        case "Pending": return .orange
-        case "Succeeded": return .blue
-        case "Failed": return .red
-        default: return .gray
-        }
-    }
-
     // MARK: - Local DNS
 
     private func localDNSCard(zone: String) -> some View {
@@ -491,8 +410,7 @@ struct ClusterDetailView: View {
         return GroupBox("Local DNS") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text(verbatim: "*.\(zone)")
-                        .font(.system(.callout, design: .monospaced))
+                    namePattern(zone: zone)
                         .textSelection(.enabled)
                     Spacer()
                     if state != .missing {
@@ -503,8 +421,7 @@ struct ClusterDetailView: View {
                 }
                 if let fleetZone = model.fleetZone(for: cluster.name) {
                     HStack(spacing: 8) {
-                        Text(verbatim: "*.\(fleetZone)")
-                            .font(.system(.callout, design: .monospaced))
+                        ZoneName(zone: fleetZone, domain: model.localDNS?.domain ?? "")
                             .textSelection(.enabled)
                         Text("fleet zone")
                             .font(.caption)
@@ -528,6 +445,18 @@ struct ClusterDetailView: View {
                         }
                         .controlSize(.small)
                         .disabled(model.inFlightAction != nil)
+                    }
+                }
+                if model.aliasTemplate != nil, state == .ready, detail?.externalDNSAlias == false {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle").foregroundStyle(.secondary).imageScale(.small)
+                        Text("This cluster's ExternalDNS predates aliases. Re-attach to give every Service its <service>-<namespace> alias, which the cluster wildcard covers.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Re-attach") { confirmAttach = true }
+                            .controlSize(.small)
+                            .disabled(model.inFlightAction != nil)
                     }
                 }
                 if ingressDrift {
@@ -613,8 +542,8 @@ struct ClusterDetailView: View {
             Image(systemName: "lock.fill")
                 .foregroundStyle(renewSoon ? .orange : .green)
                 .imageScale(.small)
-            Text(verbatim: zone.wildcard)
-                .font(.system(.caption, design: .monospaced))
+            ZoneName(zone: String(zone.wildcard.dropFirst(2)), domain: model.localDNS?.domain ?? "",
+                     font: .system(.callout, design: .monospaced))
                 .textSelection(.enabled)
             Text(verbatim: secret)
                 .font(.caption.monospaced())
@@ -701,32 +630,6 @@ struct ClusterDetailView: View {
 
     // MARK: - Kubeconfig
 
-    private var accessCard: some View {
-        GroupBox("API server") {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(verbatim: "https://\(model.apiServer(for: cluster))")
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled)
-                    CopyIconButton(text: "https://\(model.apiServer(for: cluster))", help: "Copy the API server address")
-                }
-                Text(cluster.kubeconfigPath)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                HStack {
-                    Button {
-                        copy("export KUBECONFIG=\(cluster.kubeconfigPath)")
-                    } label: {
-                        Label("Copy export command", systemImage: "doc.on.doc")
-                    }
-                    Spacer()
-                }
-            }
-            .padding(6)
-        }
-    }
-
     private func copy(_ s: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -761,65 +664,148 @@ struct ClusterDetailView: View {
         )
     }
 
-    private func statPill(_ label: String, _ value: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(label).foregroundStyle(.secondary)
-            Text(value).bold()
+
+}
+
+// MARK: - Overview cards
+
+extension ClusterDetailView {
+    /// Pods, nodes and the API server as three figures.
+    var summaryCards: some View {
+        let pods = detail?.pods ?? []
+        let running = pods.filter { $0.status.phase == "Running" }.count
+        let notRunning = pods.count - running
+        let namespaces = Set(pods.compactMap(\.metadata.namespace)).count
+        let nodes = detail?.nodes ?? []
+        let ready = nodes.filter(\.ready).count
+        let api = "https://\(model.apiServer(for: cluster))"
+        return Grid(horizontalSpacing: 12) {
+            GridRow {
+                statCard("Pods", figure: detail == nil || detail?.loading == true && pods.isEmpty ? "…" : "\(running) running",
+                         detail: notRunning > 0 ? "\(notRunning) not running · \(namespaces) namespaces" : "\(namespaces) namespaces",
+                         warn: notRunning > 0)
+                statCard("Nodes", figure: nodes.isEmpty ? "…" : (ready == nodes.count ? "\(ready) ready" : "\(ready) of \(nodes.count) ready"),
+                         detail: nodes.first.map { n in [n.metadata.name, n.status.nodeInfo?.architecture].compactMap { $0 }.joined(separator: " · ") } ?? "",
+                         warn: ready < nodes.count)
+                    .help(nodes.map(nodeHelp).joined(separator: "\n\n"))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("API server").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(verbatim: api)
+                            .font(.system(.title3, design: .monospaced))
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        CopyIconButton(text: api, help: "Copy \(api)")
+                    }
+                    Button("Copy export KUBECONFIG=…") { copy("export KUBECONFIG=\(cluster.kubeconfigPath)") }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .help(cluster.kubeconfigPath)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .modifier(CardBackground())
+            }
         }
-        .font(.caption.monospacedDigit())
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(
-            Capsule().fill(Color.secondary.opacity(0.10))
-        )
+    }
+
+    private func statCard(_ title: String, figure: String, detail: String, warn: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(figure).font(.title2.weight(.semibold)).foregroundStyle(warn ? Color.orange : Color.primary)
+            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(CardBackground())
+    }
+
+    private func nodeHelp(_ n: KubeNode) -> String {
+        var parts = [n.metadata.name + (n.ready ? "" : " (not ready)")]
+        if let v = n.status.nodeInfo?.kubeletVersion { parts.append("kubelet \(v)") }
+        if let cpu = n.status.capacity?.cpu { parts.append("cpu \(cpu)") }
+        if let mem = n.status.capacity?.memory { parts.append("mem \(Self.humanMemory(mem))") }
+        if let os = n.status.nodeInfo?.osImage { parts.append(os) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// `<svc>.<ns>` (and `<svc>-<ns>` with aliases) `.<cluster>.<domain>`, colored.
+    func namePattern(zone: String) -> some View {
+        let alias = model.aliasTemplate != nil && detail?.externalDNSAlias != false
+        var parts = [Text("<svc>").foregroundColor(NamePartColor.service),
+                     Text(".").foregroundColor(NamePartColor.separator),
+                     Text("<ns>").foregroundColor(NamePartColor.namespace)]
+        if alias {
+            parts += [Text(" and ").foregroundColor(.secondary),
+                      Text("<svc>").foregroundColor(NamePartColor.service),
+                      Text("-").foregroundColor(NamePartColor.separator),
+                      Text("<ns>").foregroundColor(NamePartColor.namespace)]
+        }
+        parts.append(Text(".").foregroundColor(NamePartColor.separator))
+        return HStack(spacing: 0) {
+            joined(parts).font(.system(.callout, design: .monospaced))
+            ZoneName(zone: zone, domain: model.localDNS?.domain ?? "", wildcard: false)
+        }
     }
 }
 
-// MARK: - Service TLS
+/// The background of an Overview card.
+private struct CardBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.15)))
+    }
+}
+
+// MARK: - Cluster TLS
 
 extension ClusterDetailView {
-    private var loadBalancers: [KubeService] {
-        (detail?.services ?? []).filter(\.isLoadBalancer)
-            .sorted { ($0.metadata.namespace ?? "", $0.metadata.name) < ($1.metadata.namespace ?? "", $1.metadata.name) }
-    }
-
-    /// The cluster's certificates in one place: the wildcard (what it covers),
-    /// cert-manager (needed only for other names), and per Service the name
-    /// that has a certificate, with a fix where none does.
-    func serviceTLSCard(_ ca: LocalCAStatus, zone: String) -> some View {
-        GroupBox("Service TLS") {
-            VStack(alignment: .leading, spacing: 10) {
-                tlsRows(ca)
-                Text("The wildcard covers names one label under \(zone): the alias <service>-<namespace>.\(zone) and names you choose, such as app.\(zone). Not the automatic <service>.<namespace>.\(zone).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Divider()
-                certManagerRow
-                if !loadBalancers.isEmpty {
-                    Divider()
-                    if model.aliasTemplate != nil, detail?.externalDNSAlias == false {
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle").foregroundStyle(.secondary).imageScale(.small)
-                            Text("This cluster's ExternalDNS predates aliases. Re-attach local DNS to give every Service its <service>-<namespace> alias.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Re-attach") { confirmAttach = true }
-                                .controlSize(.small)
-                                .disabled(model.inFlightAction != nil)
-                        }
-                    }
-                    coverageGrid
-                    DisclosureGroup(isExpanded: $showRecipes) {
-                        recipes(zone: zone).padding(.top, 6)
-                    } label: {
-                        Text("Serve a Service over HTTPS").font(.callout)
-                    }
+    /// The cluster's certificate: the wildcard and what it covers, and
+    /// cert-manager for the names it doesn't. Per-Service status is in the
+    /// Services tab.
+    func clusterTLSCard(_ ca: LocalCAStatus, zone: String) -> some View {
+        GroupBox("TLS") {
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Cluster wildcard").font(.callout.weight(.semibold))
+                    tlsRows(ca)
+                    coverageExample(zone: zone)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("cert-manager").font(.callout.weight(.semibold))
+                    certManagerRow
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(6)
+        }
+        .confirmationDialog("Install cert-manager on \(cluster.name)?", isPresented: $confirmCertManager) {
+            Button("Install cert-manager") {
+                Task { await model.installCertManager(for: cluster) }
+            }
+        } message: {
+            Text("Runs helm install cert-manager (\(Helm.certManagerVersion), namespace cert-manager, CRDs included), then marina ca attach \(cluster.name), which creates the marina-ca ClusterIssuer and restarts the nodes' containerd.")
+        }
+    }
+
+    /// Which names the wildcard covers, with the cluster's own parts colored.
+    private func coverageExample(zone: String) -> some View {
+        let domain = model.localDNS?.domain ?? ""
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Covers names one label under the cluster:").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark").foregroundStyle(.green).imageScale(.small)
+                ColoredName(name: "web-default.\(zone)", service: "web", namespace: "default", zone: zone, domain: domain)
+                Text("alias, or a name you choose").font(.caption).foregroundStyle(.tertiary)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "xmark").foregroundStyle(.orange).imageScale(.small)
+                ColoredName(name: "web.default.\(zone)", service: "web", namespace: "default", zone: zone, domain: domain)
+                Text("automatic name: needs cert-manager").font(.caption).foregroundStyle(.tertiary)
+            }
         }
     }
 
@@ -827,151 +813,57 @@ extension ClusterDetailView {
     private var certManagerRow: some View {
         switch detail?.certManager {
         case .ready:
-            Label("cert-manager is installed, with the marina-ca ClusterIssuer: it can issue certificates for any name under this cluster's zone.",
+            Label("Installed, with the marina-ca ClusterIssuer: it can issue a certificate for any name under this cluster's zone.",
                   systemImage: "checkmark.circle.fill")
                 .font(.caption)
                 .foregroundStyle(.green)
         case .noIssuer:
-            HStack(spacing: 6) {
-                Label("cert-manager is installed, but not the marina-ca ClusterIssuer.", systemImage: "exclamationmark.circle")
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Installed, but not the marina-ca ClusterIssuer.", systemImage: "exclamationmark.circle")
                     .font(.caption)
                     .foregroundStyle(.orange)
-                Spacer()
-                Button("Create it (marina ca attach)") { confirmCAAttach = true }
+                Button("Create the issuer (marina ca attach)") { confirmCAAttach = true }
                     .controlSize(.small)
                     .disabled(model.inFlightAction != nil)
             }
         case .absent:
             VStack(alignment: .leading, spacing: 6) {
-                Label("cert-manager is not installed.", systemImage: "info.circle")
+                Label("Not installed.", systemImage: "info.circle")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
-                Text("Needed only for certificates on names the wildcard doesn't cover, such as the automatic <service>.<namespace> names. marina never installs it. Once it runs, marina ca attach \(cluster.name) adds the marina-ca ClusterIssuer.")
+                Text("Needed only for certificates on names the wildcard doesn't cover, such as the automatic <service>.<namespace> names. It then issues them from the marina-ca ClusterIssuer.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(alignment: .top) {
-                    Text(verbatim: certManagerCommands)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.2)))
-                    CopyIconButton(text: certManagerCommands, help: "Copy the commands")
+                Button {
+                    confirmCertManager = true
+                } label: {
+                    Label("Install cert-manager", systemImage: "arrow.down.circle")
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.inFlightAction != nil)
+                DisclosureGroup("Or run it yourself") {
+                    HStack(alignment: .top) {
+                        Text(verbatim: certManagerCommands)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.2)))
+                        CopyIconButton(text: certManagerCommands, help: "Copy the commands")
+                    }
+                }
+                .font(.caption)
             }
         case nil:
-            Text(detail?.loading == true ? "Checking cert-manager…" : "Couldn't tell whether cert-manager is installed.")
+            Text(detail?.loading == true ? "Checking…" : "Couldn't tell whether cert-manager is installed.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
     private var certManagerCommands: String {
-        "helm install cert-manager oci://quay.io/jetstack/charts/cert-manager -n cert-manager --create-namespace --set crds.enabled=true\nmarina ca attach \(cluster.name)"
-    }
-
-    private var coverageGrid: some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 6) {
-            GridRow {
-                Text("Service").font(.caption).foregroundStyle(.tertiary)
-                Text("Name with a certificate").font(.caption).foregroundStyle(.tertiary)
-                Text("Status").font(.caption).foregroundStyle(.tertiary)
-            }
-            ForEach(loadBalancers) { svc in
-                coverageRow(svc)
-            }
-        }
-    }
-
-    private func coverageRow(_ svc: KubeService) -> some View {
-        let ns = svc.metadata.namespace ?? "default"
-        let names = model.dnsNames(for: svc, in: cluster.name)
-        let covered = names.first { model.wildcardCoverage(for: $0.name, in: cluster.name) != nil }
-        let zone = model.dnsZone(for: cluster.name) ?? ""
-        let suggestion = model.suggestedTLSName(for: svc, in: cluster.name)
-        return GridRow {
-            HStack(spacing: 4) {
-                Text(verbatim: "\(ns) /").font(.caption).foregroundStyle(NamePartColor.namespace)
-                Text(verbatim: svc.metadata.name).font(.callout.weight(.semibold))
-            }
-            if let covered {
-                let isFleet = model.isFleetName(covered.name, in: cluster.name)
-                ColoredName(name: covered.name, service: svc.metadata.name, namespace: ns,
-                            zone: isFleet ? model.fleetZone(for: cluster.name) ?? zone : zone,
-                            domain: model.localDNS?.domain ?? "")
-                    .textSelection(.enabled)
-                Label("Covered", systemImage: "lock.fill").font(.caption).foregroundStyle(.green)
-            } else {
-                Text(svc.externalIPs.isEmpty ? "waiting for an IP" : "none").font(.callout).foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Text("Not covered").font(.caption).foregroundStyle(.orange)
-                    if let suggestion, !svc.externalIPs.isEmpty {
-                        Button("Add \(suggestion.hasSuffix("." + zone) ? String(suggestion.dropLast(zone.count + 1)) : suggestion)") {
-                            Task { await model.addHostname(suggestion, to: svc, in: cluster) }
-                        }
-                        .controlSize(.small)
-                        .disabled(model.inFlightAction != nil || detail?.externalDNS == .missing)
-                        .help("Adds \(suggestion) to the Service's external-dns.kubernetes.io/hostname annotation. ExternalDNS publishes it within ~15 s; the wildcard covers it.")
-                    }
-                }
-            }
-        }
-    }
-
-    private func recipes(zone: String) -> some View {
-        let svc = loadBalancers.first { s in
-            !model.dnsNames(for: s, in: cluster.name).contains { model.wildcardCoverage(for: $0.name, in: cluster.name) != nil }
-        } ?? loadBalancers[0]
-        let ns = svc.metadata.namespace ?? "default"
-        let host = model.aliasName(for: svc, in: cluster.name) ?? "\(svc.metadata.name)-\(ns).\(zone)"
-        let port = (svc.spec.ports ?? []).first { $0.protocolValue.uppercased() == "TCP" }?.port ?? 80
-        let auto = model.automaticName(for: svc, in: cluster.name) ?? "\(svc.metadata.name).\(ns).\(zone)"
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("marina issues the certificate; the pod, or an ingress controller, serves TLS with it. Examples for \(ns)/\(svc.metadata.name):")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            RecipeView(
-                title: "Ingress with the wildcard (\(host))",
-                note: "Needs an ingress controller, and the Secret in \(ns) (Copy to namespace, above). The host resolves once it has a DNS name: on the controller's Service (annotation), or with network.dns.ingress: true.",
-                yaml: """
-                apiVersion: networking.k8s.io/v1
-                kind: Ingress
-                metadata:
-                  name: \(svc.metadata.name)
-                  namespace: \(ns)
-                spec:
-                  tls:
-                    - hosts: [\(host)]
-                      secretName: marina-wildcard-tls
-                  rules:
-                    - host: \(host)
-                      http:
-                        paths:
-                          - path: /
-                            pathType: Prefix
-                            backend:
-                              service:
-                                name: \(svc.metadata.name)
-                                port:
-                                  number: \(port)
-                """)
-            RecipeView(
-                title: "cert-manager Certificate for the automatic name (\(auto))",
-                note: "Needs cert-manager and the marina-ca ClusterIssuer (above). The pod mounts Secret \(svc.metadata.name)-tls.",
-                yaml: """
-                apiVersion: cert-manager.io/v1
-                kind: Certificate
-                metadata:
-                  name: \(svc.metadata.name)-tls
-                  namespace: \(ns)
-                spec:
-                  secretName: \(svc.metadata.name)-tls
-                  dnsNames: [\(auto)]
-                  issuerRef:
-                    kind: ClusterIssuer
-                    name: marina-ca
-                """)
-        }
+        "helm install cert-manager oci://quay.io/jetstack/charts/cert-manager --version \(Helm.certManagerVersion) -n cert-manager --create-namespace --set crds.enabled=true\nmarina ca attach \(cluster.name)"
     }
 }
