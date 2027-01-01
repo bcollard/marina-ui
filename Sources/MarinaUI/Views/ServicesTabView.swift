@@ -35,7 +35,15 @@ struct ServicesTabView: View {
                         service: svc,
                         probes: probes,
                         dns: dnsContext(for: svc),
-                        routable: { model.isRoutable($0) }
+                        tls: tlsContext(for: svc),
+                        routable: { model.isRoutable($0) },
+                        busy: model.inFlightAction != nil,
+                        addName: { name in Task { await model.addHostname(name, to: svc, in: cluster) } },
+                        copySecret: { fleet in
+                            Task {
+                                await model.copyWildcardSecret(from: cluster, to: svc.metadata.namespace ?? "default", fleet: fleet)
+                            }
+                        }
                     )
                 }
             }
@@ -68,6 +76,17 @@ struct ServicesTabView: View {
         )
     }
 
+    /// nil when the local CA or the zone is off: nothing to say about TLS.
+    private func tlsContext(for svc: KubeService) -> ServiceTLS? {
+        guard let ca = model.localCA, ca.enabled, let zone = model.dnsZone(for: cluster.name) else { return nil }
+        return ServiceTLS(
+            zone: zone,
+            clusterWildcard: ca.cluster(cluster.name)?.wildcard,
+            automaticName: model.automaticName(for: svc, in: cluster.name),
+            suggestedName: model.suggestedTLSName(for: svc, in: cluster.name)
+        )
+    }
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
             Text("LoadBalancer services")
@@ -83,6 +102,16 @@ struct ServicesTabView: View {
             }
         }
     }
+}
+
+/// What the local CA offers one Service.
+private struct ServiceTLS {
+    let zone: String
+    /// `*.<cluster>.<domain>` once issued; nil before `marina ca attach`.
+    let clusterWildcard: String?
+    let automaticName: String?
+    /// A one-label name the wildcard would cover.
+    let suggestedName: String?
 }
 
 /// What the local DNS zone knows about one Service.
@@ -117,7 +146,11 @@ private struct ServiceCard: View {
     let service: KubeService
     let probes: [String: AppModel.ProbeResult]
     let dns: ServiceDNS?
+    let tls: ServiceTLS?
     let routable: (String) -> Bool?
+    let busy: Bool
+    let addName: (String) -> Void
+    let copySecret: (_ fleet: Bool) -> Void
 
     private var ips: [String] { service.externalIPs }
     private var ports: [KubeService.Port] { service.spec.ports ?? [] }
@@ -142,6 +175,10 @@ private struct ServiceCard: View {
 
                 if let dns, !ips.isEmpty {
                     namesBlock(dns)
+                    if let tls, !dns.names.isEmpty {
+                        TLSBlock(service: service, dns: dns, tls: tls, busy: busy,
+                                 addName: addName, copySecret: copySecret)
+                    }
                 }
 
                 if !ports.isEmpty {
@@ -170,6 +207,7 @@ private struct ServiceCard: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .help("LoadBalancer VIP")
+                CopyIconButton(text: ip, help: "Copy \(ip)")
             }
         }
     }
@@ -233,11 +271,19 @@ private struct ServiceCard: View {
                         port: port,
                         ip: ip,
                         host: dns?.host(for: ip),
+                        covered: coverage(for: dns?.host(for: ip)),
                         probe: ip.isEmpty ? nil : probes["\(ip):\(port.port)"]
                     )
                 }
             }
         }
+    }
+
+    /// Whether a certificate covers the endpoint's name; nil when it doesn't
+    /// matter (no name, or the local CA off).
+    private func coverage(for host: String?) -> Bool? {
+        guard let host, let dns, dns.caEnabled else { return nil }
+        return dns.coverage[host] != nil
     }
 
     /// Ports are worth describing before MetalLB assigns a VIP; "" stands for
@@ -395,6 +441,8 @@ private struct PortRow: View {
     let ip: String
     /// Published DNS name for this VIP, used in the endpoint when present.
     let host: String?
+    /// Whether a marina certificate covers `host`; nil when unknown or moot.
+    let covered: Bool?
     let probe: AppModel.ProbeResult?
     @State private var copied = false
 
@@ -433,11 +481,19 @@ private struct PortRow: View {
         if ip.isEmpty {
             Text("—").foregroundStyle(.tertiary)
         } else if let url, let scheme {
-            Link(url.absoluteString, destination: url)
-                .font(.system(.callout, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help("\(scheme.name.uppercased()) — \(scheme.reason)")
+            HStack(spacing: 6) {
+                Link(url.absoluteString, destination: url)
+                    .font(.system(.callout, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help("\(scheme.name.uppercased()) — \(scheme.reason)")
+                if scheme.name == "https", covered == false {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help("No marina certificate covers \(address): the browser will warn, unless the workload serves a certificate of its own. See TLS above.")
+                }
+            }
         } else {
             Text(verbatim: endpoint)
                 .font(.system(.callout, design: .monospaced))
@@ -552,6 +608,200 @@ struct PortScheme: Equatable {
             return PortScheme(name: "https", reason: "guessed from port \(port.port)")
         default:
             return nil
+        }
+    }
+}
+
+/// A borderless copy icon that turns into a checkmark for two seconds.
+private struct CopyIconButton: View {
+    let text: String
+    let help: String
+    var systemImage = "doc.on.doc"
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : systemImage)
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+    }
+}
+
+/// How a Service gets HTTPS from the local CA. marina issues the certificate;
+/// the workload or an ingress controller serves TLS with it. The wildcard
+/// covers one label under the cluster zone, so the default automatic name
+/// (two labels) needs a name of its own or a cert-manager certificate.
+private struct TLSBlock: View {
+    let service: KubeService
+    let dns: ServiceDNS
+    let tls: ServiceTLS
+    let busy: Bool
+    let addName: (String) -> Void
+    let copySecret: (_ fleet: Bool) -> Void
+    @State private var showRecipes = false
+
+    private var namespace: String { service.metadata.namespace ?? "default" }
+    /// The first name a wildcard covers, most deliberate first.
+    private var coveredName: (name: String, coverage: WildcardCoverage)? {
+        dns.names.lazy.compactMap { rec in dns.coverage[rec.name].map { (rec.name, $0) } }.first
+    }
+    private var firstPort: Int {
+        (service.spec.ports ?? []).first { $0.protocolValue.uppercased() == "TCP" }?.port ?? 80
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            status
+            actions
+            DisclosureGroup(isExpanded: $showRecipes) {
+                recipes.padding(.top, 4)
+            } label: {
+                Text("Serve it over HTTPS")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.06)))
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        if tls.clusterWildcard == nil && coveredName == nil {
+            Label("TLS: no certificate issued for this cluster yet. Issue its wildcard from the Overview tab.",
+                  systemImage: "lock.slash")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if let covered = coveredName {
+            Label {
+                Text("TLS: \(Text(verbatim: covered.name).font(.caption.monospaced())) is covered by \(Text(verbatim: covered.coverage.wildcard).font(.caption.monospaced())), trusted by this Mac. Certificate: Secret \(Text(verbatim: covered.coverage.secret).font(.caption.monospaced())).")
+            } icon: {
+                Image(systemName: "lock.fill").foregroundStyle(.green)
+            }
+            .font(.caption)
+        } else {
+            Label {
+                Text("TLS: no certificate covers these names. The wildcard \(Text(verbatim: tls.clusterWildcard ?? "*.\(tls.zone)").font(.caption.monospaced())) covers one label; \(Text(verbatim: tls.automaticName ?? "the automatic name").font(.caption.monospaced())) has two.")
+            } icon: {
+                Image(systemName: "lock.slash").foregroundStyle(.orange)
+            }
+            .font(.caption)
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if coveredName == nil, tls.clusterWildcard != nil, let name = tls.suggestedName {
+                Button {
+                    addName(name)
+                } label: {
+                    Label("Add name \(name)", systemImage: "plus")
+                }
+                .disabled(busy)
+                .help("Adds \(name) to the Service's external-dns.kubernetes.io/hostname annotation. ExternalDNS publishes it within ~15 s; the wildcard covers it.")
+            }
+            if let covered = coveredName, namespace != "default" {
+                let fleet: Bool = { if case .fleet = covered.coverage { return true }; return false }()
+                Button {
+                    copySecret(fleet)
+                } label: {
+                    Label("Copy certificate to \(namespace)", systemImage: "doc.on.doc")
+                }
+                .disabled(busy)
+                .help("Copies \(covered.coverage.secret) into namespace \(namespace): a pod or an Ingress reads a Secret from its own namespace only (marina ca secret).")
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private var recipes: some View {
+        let host = coveredName?.name ?? tls.suggestedName ?? "app.\(tls.zone)"
+        let secret: String = {
+            if let c = coveredName, case .fleet = c.coverage { return "marina-fleet-wildcard-tls" }
+            return "marina-wildcard-tls"
+        }()
+        let auto = tls.automaticName ?? "\(service.metadata.name).\(namespace).\(tls.zone)"
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("marina issues the certificate; the pod, or an ingress controller, serves TLS with it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            RecipeView(
+                title: "Ingress with the wildcard (\(host))",
+                note: "Needs an ingress controller, and the Secret in \(namespace). The host resolves once it has a DNS name: on the controller's Service (annotation), or with network.dns.ingress: true.",
+                yaml: """
+                apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: \(service.metadata.name)
+                  namespace: \(namespace)
+                spec:
+                  tls:
+                    - hosts: [\(host)]
+                      secretName: \(secret)
+                  rules:
+                    - host: \(host)
+                      http:
+                        paths:
+                          - path: /
+                            pathType: Prefix
+                            backend:
+                              service:
+                                name: \(service.metadata.name)
+                                port:
+                                  number: \(firstPort)
+                """)
+            RecipeView(
+                title: "Certificate for the automatic name (\(auto))",
+                note: "Needs cert-manager in the cluster, then marina ca attach <cluster> to create the marina-ca ClusterIssuer. The pod mounts Secret \(service.metadata.name)-tls.",
+                yaml: """
+                apiVersion: cert-manager.io/v1
+                kind: Certificate
+                metadata:
+                  name: \(service.metadata.name)-tls
+                  namespace: \(namespace)
+                spec:
+                  secretName: \(service.metadata.name)-tls
+                  dnsNames: [\(auto)]
+                  issuerRef:
+                    kind: ClusterIssuer
+                    name: marina-ca
+                """)
+        }
+    }
+}
+
+private struct RecipeView: View {
+    let title: String
+    let note: String
+    let yaml: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(verbatim: title).font(.caption.weight(.semibold))
+                Spacer()
+                CopyIconButton(text: yaml, help: "Copy the YAML")
+            }
+            Text(verbatim: note)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: yaml)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.2)))
         }
     }
 }
