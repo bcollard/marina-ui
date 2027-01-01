@@ -1187,6 +1187,43 @@ final class AppModel {
         }
     }
 
+    /// A one-label name the cluster's wildcard covers, for a Service that has
+    /// none: `<svc>.<cluster>.<domain>`, or `<svc>-<ns>.…` when another VIP
+    /// already has that name. nil when the zone is off.
+    func suggestedTLSName(for service: KubeService, in clusterName: String) -> String? {
+        guard let zone = dnsZone(for: clusterName) else { return nil }
+        let ips = Set(service.externalIPs)
+        let taken = { (name: String) in (self.dnsRecords ?? []).contains { $0.name == name && !ips.contains($0.ip) } }
+        let plain = "\(service.metadata.name).\(zone)"
+        if !taken(plain) { return plain }
+        return "\(service.metadata.name)-\(service.metadata.namespace ?? "default").\(zone)"
+    }
+
+    /// Add `name` to the Service's external-dns.kubernetes.io/hostname
+    /// annotation (keeping the names already there). ExternalDNS publishes it
+    /// within one sync (~15 s), so the zone is re-read twice after.
+    func addHostname(_ name: String, to service: KubeService, in cluster: KindCluster) async {
+        guard inFlightAction == nil else { return }
+        let names = service.hostnameAnnotation.filter { $0 != name } + [name]
+        let kube = KubeClient(kubeconfigPath: cluster.kubeconfigPath)
+        await runAction("Adding \(name) to Service \(service.metadata.namespace ?? "default")/\(service.metadata.name)",
+                        scope: .cluster(cluster.name)) {
+            try await kube.annotate("service", service.metadata.name,
+                                    namespace: service.metadata.namespace ?? "default",
+                                    key: "external-dns.kubernetes.io/hostname",
+                                    value: names.joined(separator: ","))
+        }
+        Task { [weak self] in
+            for delay in [20, 25] {
+                try? await Task.sleep(for: .seconds(delay))
+                await self?.refreshDNSRecords()
+                if let self, self.clusterDetail?.cluster.name == cluster.name {
+                    self.resolveDNSNames(for: cluster)
+                }
+            }
+        }
+    }
+
     /// Copy the cluster's (or its fleet's) wildcard Secret into a namespace, so
     /// an Ingress or a pod there can use it.
     func copyWildcardSecret(from cluster: KindCluster, to namespace: String, fleet: Bool) async {

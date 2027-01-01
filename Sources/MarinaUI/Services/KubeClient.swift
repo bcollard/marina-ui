@@ -222,6 +222,13 @@ struct KubeClient: Sendable {
         }
     }
 
+    /// `kubectl annotate --overwrite` one object.
+    func annotate(_ kind: String, _ name: String, namespace: String, key: String, value: String) async throws -> ProcessResult {
+        try await ProcessRunner.run("kubectl", baseArgs([
+            "annotate", kind, name, "-n", namespace, "--overwrite", "\(key)=\(value)",
+        ]))
+    }
+
     private func baseArgs(_ rest: [String]) -> [String] {
         ["--kubeconfig", kubeconfigPath] + rest
     }
