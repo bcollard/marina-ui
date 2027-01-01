@@ -39,6 +39,9 @@ struct ServicesTabView: View {
                 ForEach(namespaces, id: \.name) { ns in
                     namespaceSection(ns.name, ns.services)
                 }
+                if let gw = model.clusterDetail?.gatewayAPI, !gw.gateways.isEmpty {
+                    GatewaysSection(model: model, cluster: cluster, snapshot: gw)
+                }
                 if model.localCA?.enabled == true, let zone = model.dnsZone(for: cluster.name) {
                     DisclosureGroup(isExpanded: $showRecipes) {
                         recipes(zone: zone).padding(.top, 6)
@@ -79,7 +82,7 @@ struct ServicesTabView: View {
                 GridRow {
                     columnHeader("Service")
                     columnHeader("Reach it at")
-                    columnHeader("TLS")
+                    columnHeader("HTTPS")
                 }
                 ForEach(svcs) { svc in
                     Divider().gridCellColumns(3)
@@ -113,12 +116,50 @@ struct ServicesTabView: View {
             default: return "Needs cert-manager: install it from the Overview tab (one click)."
             }
         }()
+        let gwAPI = model.clusterDetail?.gatewayAPI
+        let gwClass = gwAPI?.classes.first ?? "<your-gateway-class>"
         return VStack(alignment: .leading, spacing: 10) {
-            Text("marina issues the certificate; the pod, or an ingress controller, serves TLS with it. Examples for \(ns)/\(svc.metadata.name):")
+            Text("The Gateway (or the pod) serves TLS with a certificate Secret. Examples for \(ns)/\(svc.metadata.name), using marina's wildcard for \(host):")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             RecipeView(
-                title: "Ingress with the cluster wildcard (\(host))",
+                title: "Gateway API: Gateway + HTTPRoute (\(host))",
+                note: gwAPI == nil
+                    ? "This cluster has no Gateway API CRDs: install a Gateway implementation (Kong, Envoy Gateway…) first. The Secret must be in the Gateway's namespace. With network.dns.gatewayAPI: true, marina publishes the HTTPRoute hostname."
+                    : "Gateway class: \(gwAPI?.classes.joined(separator: ", ") ?? "none found"). The Secret must be in the Gateway's namespace. With network.dns.gatewayAPI: true, marina publishes the HTTPRoute hostname.",
+                yaml: """
+                apiVersion: gateway.networking.k8s.io/v1
+                kind: Gateway
+                metadata:
+                  name: web
+                  namespace: \(ns)
+                spec:
+                  gatewayClassName: \(gwClass)
+                  listeners:
+                    - name: https
+                      protocol: HTTPS
+                      port: 443
+                      hostname: "*.\(zone)"
+                      tls:
+                        certificateRefs:
+                          - name: marina-wildcard-tls
+                ---
+                apiVersion: gateway.networking.k8s.io/v1
+                kind: HTTPRoute
+                metadata:
+                  name: \(svc.metadata.name)
+                  namespace: \(ns)
+                spec:
+                  parentRefs:
+                    - name: web
+                  hostnames: [\(host)]
+                  rules:
+                    - backendRefs:
+                        - name: \(svc.metadata.name)
+                          port: \(port)
+                """)
+            RecipeView(
+                title: "Ingress (\(host))",
                 note: "Needs an ingress controller, and the Secret marina-wildcard-tls in \(ns) (Copy to namespace, in the Overview tab). The host resolves once it has a DNS name: on the controller's Service (annotation), or with network.dns.ingress: true.",
                 yaml: """
                 apiVersion: networking.k8s.io/v1
@@ -193,7 +234,7 @@ private struct ServiceRow: View {
             reachCell
                 .gridColumnAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            tlsCell
+            httpsCell
         }
     }
 
@@ -204,6 +245,12 @@ private struct ServiceRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .help(portsHelp)
+            if let gw = model.clusterDetail?.gatewayAPI?.gateways.first(where: { !Set($0.addresses).isDisjoint(with: ips) }) {
+                Label("Gateway \(gw.metadata.namespace ?? "default")/\(gw.metadata.name)", systemImage: "door.left.hand.open")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("This Service is the address of that Gateway: see Gateways below.")
+            }
         }
         .frame(minWidth: 130, alignment: .leading)
     }
@@ -258,7 +305,6 @@ private struct ServiceRow: View {
         let defaultPort = web.map { ($0.scheme.name == "http" && $0.port.port == 80) || ($0.scheme.name == "https" && $0.port.port == 443) } ?? true
         let url = web.flatMap { URL(string: "\($0.scheme.name)://\(rec.name)\(defaultPort ? "" : ":\($0.port.port)")") }
         let source = model.dnsNameSource(rec.name, for: service, in: cluster.name)
-        let covered = model.wildcardCoverage(for: rec.name, in: cluster.name) != nil
         let colored = ColoredName(name: rec.name, service: service.metadata.name, namespace: ns,
                                   zone: zone, domain: model.localDNS?.domain ?? "",
                                   scheme: web?.scheme.name, port: defaultPort ? nil : web?.port.port)
@@ -271,16 +317,13 @@ private struct ServiceRow: View {
                 colored.textSelection(.enabled)
             }
             CopyIconButton(text: url?.absoluteString ?? rec.name, help: "Copy \(url?.absoluteString ?? rec.name)")
-            Text(sourceText(source, covered: covered))
+            if let web, web.scheme.name == "https" {
+                HTTPSBadge(result: httpsResult(rec.name, web.port.port), host: rec.name, port: web.port.port)
+            }
+            Text(sourceText(source))
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .help(sourceHelp(source))
-            if web?.scheme.name == "https", caEnabled, !covered {
-                Text("browser will warn")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .help("No marina certificate covers \(rec.name), unless the workload serves one of its own.")
-            }
         }
         .contextMenu {
             Button("Copy name") { copy(rec.name) }
@@ -310,42 +353,67 @@ private struct ServiceRow: View {
         }
     }
 
+    private var httpsPorts: [Int] {
+        ports.filter { PortScheme.infer($0)?.name == "https" }.map(\.port)
+    }
+
+    private func httpsResult(_ host: String, _ port: Int) -> HTTPSResult? {
+        model.httpsResults[cluster.name]?["\(host):\(port)"]
+    }
+
+    /// The HTTPS check of every name (else IP) on every HTTPS port: what a
+    /// browser on this Mac gets, whoever issued the certificate.
     @ViewBuilder
-    private var tlsCell: some View {
-        if !caEnabled {
-            Text("—").foregroundStyle(.tertiary)
-        } else if let rec = names.first(where: { model.wildcardCoverage(for: $0.name, in: cluster.name) != nil }) {
-            let alias = model.dnsNameSource(rec.name, for: service, in: cluster.name) == .alias
-            Label(alias ? "Alias covered" : "Covered", systemImage: "lock.fill")
+    private var httpsCell: some View {
+        if httpsPorts.isEmpty {
+            Text(ports.contains { PortScheme.infer($0)?.name == "http" } ? "plain HTTP" : "—")
                 .font(.caption)
-                .foregroundStyle(.green)
-                .help("\(rec.name) is covered by the cluster's wildcard certificate, trusted by this Mac.")
+                .foregroundStyle(.tertiary)
+                .help("No port of this Service says it speaks HTTPS (appProtocol https, a port named https…, or port 443/8443).")
         } else {
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Not covered", systemImage: "lock.slash")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                if model.localCA?.cluster(cluster.name) == nil {
-                    Button("Issue the wildcard", action: openOverview)
-                        .buttonStyle(.link)
+            let hosts = names.isEmpty ? ips : names.map(\.name)
+            let results = hosts.flatMap { h in httpsPorts.compactMap { p in httpsResult(h, p).map { (h, p, $0) } } }
+            VStack(alignment: .leading, spacing: 3) {
+                if let best = results.first(where: { $0.2.isTrusted }) ?? results.first {
+                    Label(best.2.title, systemImage: best.2.symbol)
                         .font(.caption)
-                        .help("This cluster has no wildcard certificate yet: issue it from the Overview tab.")
-                } else if let pending = pendingNames.first {
+                        .foregroundStyle(best.2.color)
+                    if let line = best.2.issuerLine {
+                        Text(line).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                } else {
                     HStack(spacing: 4) {
                         ProgressView().controlSize(.mini)
-                        Text("Publishing…").font(.caption).foregroundStyle(.secondary)
+                        Text("Checking…").font(.caption).foregroundStyle(.secondary)
                     }
-                    .help("\(pending) is in the Service's annotation; ExternalDNS publishes it within ~15 s.")
-                } else if let name = model.suggestedTLSName(for: service, in: cluster.name), !ips.isEmpty {
-                    let zone = model.dnsZone(for: cluster.name) ?? ""
-                    Button("Add \(name.hasSuffix("." + zone) ? String(name.dropLast(zone.count + 1)) : name)") {
-                        Task { await model.addHostname(name, to: service, in: cluster) }
-                    }
-                    .controlSize(.small)
-                    .disabled(model.inFlightAction != nil || model.clusterDetail?.externalDNS == .missing)
-                    .help("Adds \(name) to the Service's external-dns.kubernetes.io/hostname annotation. ExternalDNS publishes it within ~15 s; the cluster wildcard covers it.")
                 }
+                if !results.isEmpty, !results.contains(where: { $0.2.isTrusted }) { localCAHint }
             }
+            .frame(minWidth: 150, alignment: .leading)
+            .help(results.map { $0.2.help(host: $0.0, port: $0.1) }.joined(separator: "\n\n"))
+        }
+    }
+
+    /// When nothing trusted is served, the one fix marina can make itself: a
+    /// name its local CA's wildcard covers (the workload must then serve it).
+    @ViewBuilder
+    private var localCAHint: some View {
+        if caEnabled, let pending = pendingNames.first {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Publishing…").font(.caption).foregroundStyle(.secondary)
+            }
+            .help("\(pending) is in the Service's annotation; ExternalDNS publishes it within ~15 s.")
+        } else if caEnabled, model.localCA?.cluster(cluster.name) != nil,
+                  !names.contains(where: { model.wildcardCoverage(for: $0.name, in: cluster.name) != nil }),
+                  let name = model.suggestedTLSName(for: service, in: cluster.name), !ips.isEmpty {
+            let zone = model.dnsZone(for: cluster.name) ?? ""
+            Button("Add \(name.hasSuffix("." + zone) ? String(name.dropLast(zone.count + 1)) : name)") {
+                Task { await model.addHostname(name, to: service, in: cluster) }
+            }
+            .controlSize(.small)
+            .disabled(model.inFlightAction != nil || model.clusterDetail?.externalDNS == .missing)
+            .help("Adds \(name), a name marina's local CA wildcard (Secret default/marina-wildcard-tls) covers. The workload or its Gateway must then serve that certificate.")
         }
     }
 
@@ -358,10 +426,10 @@ private struct ServiceRow: View {
         }
     }
 
-    private func sourceText(_ s: DNSNameSource, covered: Bool) -> String {
+    private func sourceText(_ s: DNSNameSource) -> String {
         switch s {
         case .annotation: return "your name"
-        case .alias: return covered ? "alias, covered by the wildcard" : "alias"
+        case .alias: return "alias"
         case .automatic: return "automatic"
         case .sharedVIP: return "same IP"
         }
@@ -415,5 +483,113 @@ private struct ServiceRow: View {
     private func copy(_ s: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
+    }
+}
+
+/// Gateways with their listeners and the HTTPRoutes attached to them, and an
+/// HTTPS check of each route hostname on each HTTPS listener.
+private struct GatewaysSection: View {
+    @Bindable var model: AppModel
+    let cluster: KindCluster
+    let snapshot: GatewayAPISnapshot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Gateways").font(.headline)
+                Text("\(snapshot.gateways.count) · Gateway API").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(snapshot.gateways) { gw in gatewayCard(gw) }
+        }
+    }
+
+    private func gatewayCard(_ gw: KubeGateway) -> some View {
+        let routes = snapshot.routes(of: gw)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(verbatim: gw.metadata.name).font(.headline)
+                Text(verbatim: gw.metadata.namespace ?? "default").font(.caption).foregroundStyle(NamePartColor.namespace)
+                Text("class \(gw.spec.gatewayClassName)").font(.caption).foregroundStyle(.secondary)
+                ForEach(gw.addresses, id: \.self) { a in
+                    Text(verbatim: a).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    CopyIconButton(text: a, help: "Copy \(a)")
+                }
+                Spacer()
+                switch gw.programmed {
+                case true?: Label("Programmed", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                case false?:
+                    Label("Not programmed", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                        .help(gw.status?.conditions?.first { $0.type == "Programmed" }?.message ?? "")
+                case nil: Text("no status yet").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 5) {
+                GridRow {
+                    ForEach(["Listener", "Port", "Hostname", "Certificate", "Routes"], id: \.self) {
+                        Text($0).font(.caption).foregroundStyle(.tertiary)
+                    }
+                }
+                ForEach(gw.spec.listeners) { l in
+                    GridRow {
+                        Text(verbatim: l.name).font(.callout.monospaced())
+                        Text(verbatim: "\(l.port)/\(l.protocol)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text(verbatim: l.hostname ?? "any").font(.caption.monospaced()).foregroundStyle(l.hostname == nil ? .tertiary : .secondary)
+                        Text(verbatim: l.tls?.certificateRefs?.map { ($0.namespace.map { "\($0)/" } ?? "") + $0.name }.joined(separator: ", ") ?? "—")
+                            .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text("\(gw.listenerStatus(l.name)?.attachedRoutes ?? 0)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !routes.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(routes) { r in routeLine(r, gw) }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.15)))
+    }
+
+    private func routeLine(_ r: KubeHTTPRoute, _ gw: KubeGateway) -> some View {
+        let https = gw.spec.listeners.filter { $0.protocol.uppercased() == "HTTPS" }
+        let http = gw.spec.listeners.filter { $0.protocol.uppercased() == "HTTP" }
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("HTTPRoute").font(.caption).foregroundStyle(.tertiary)
+            Text(verbatim: r.metadata.name).font(.callout.weight(.semibold))
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(r.spec.hostnames ?? [], id: \.self) { h in
+                    let tls = https.first { WildcardCoverage.matches(h, listener: $0.hostname) }
+                    let plain = http.first { WildcardCoverage.matches(h, listener: $0.hostname) }
+                    let scheme = tls != nil ? "https" : "http"
+                    let port = tls?.port ?? plain?.port ?? 80
+                    let defaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+                    let url = URL(string: "\(scheme)://\(h)\(defaultPort ? "" : ":\(port)")")
+                    HStack(spacing: 6) {
+                        if let url {
+                            Link(url.absoluteString, destination: url).font(.callout.monospaced())
+                        }
+                        CopyIconButton(text: url?.absoluteString ?? h, help: "Copy \(url?.absoluteString ?? h)")
+                        if let tls {
+                            HTTPSBadge(result: model.httpsResults[cluster.name]?["\(h):\(tls.port)"], host: h, port: tls.port)
+                        }
+                        if !isPublished(h) {
+                            Text(model.dnsZone(for: cluster.name).map { h.hasSuffix("." + $0) } == true
+                                 ? "no DNS name yet (network.dns.gatewayAPI)" : "not in marina's zone")
+                                .font(.caption).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                if (r.spec.hostnames ?? []).isEmpty {
+                    Text("any hostname").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    private func isPublished(_ host: String) -> Bool {
+        (model.dnsRecords ?? []).contains { $0.name == host }
     }
 }

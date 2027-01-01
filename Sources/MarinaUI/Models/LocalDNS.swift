@@ -70,6 +70,17 @@ enum WildcardCoverage: Sendable, Hashable {
         }
     }
 
+    /// Whether a Gateway listener's hostname (nil = any, `*.x` = one label
+    /// under x) accepts `host`.
+    static func matches(_ host: String, listener: String?) -> Bool {
+        guard let l = listener, !l.isEmpty else { return true }
+        if l.hasPrefix("*.") {
+            let zone = String(l.dropFirst(2))
+            return host.hasSuffix("." + zone) && !host.dropLast(zone.count + 1).contains(".")
+        }
+        return host == l
+    }
+
     /// Whether `name` is exactly one label under `zone`.
     static func isOneLabel(_ name: String, under zone: String) -> Bool {
         guard name.hasSuffix("." + zone) else { return false }
