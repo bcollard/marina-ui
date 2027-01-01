@@ -296,6 +296,22 @@ final class AppModel {
         return nil
     }
 
+    /// The VM's routed address (x.y.255.50 of the kind network), which marina
+    /// v0.3.18+ puts on the VM's loopback. The Mac reaches it through the host
+    /// route, so macOS Local Network Privacy does not block it (it can block the
+    /// lima0 IP for apps' child processes), and it never changes. Every port
+    /// Docker publishes in the VM answers on it. nil with an older marina, a
+    /// non-/16 kind network, or no config.
+    var routedAddress: String? {
+        guard let v = marinaVersion.map(UpdateChecker.cleanVersion),
+              !UpdateChecker.isNewer("0.3.18", than: v),
+              let cidr = config?.network?.kindBridgeCIDR,
+              let net = IPv4CIDR(cidr), net.mask <= 0xFFFF_0000
+        else { return nil }
+        let base = net.network
+        return "\(base >> 24).\((base >> 16) & 0xFF).255.50"
+    }
+
     /// Whether the Mac has a route to an address: marina routes only the kind
     /// bridge CIDR to the VM. nil when the CIDR isn't known.
     func isRoutable(_ ip: String) -> Bool? {
