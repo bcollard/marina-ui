@@ -587,6 +587,42 @@ final class AppModel {
                 selection = nil
             }
             await refreshSelection()
+            return
+        }
+
+        // The cluster set is the same, but what runs in the selected cluster
+        // changes under `kubectl apply` all the time: re-read it in place.
+        if case .cluster(let name) = selection,
+           let cluster = clusters.first(where: { $0.name == name }) {
+            await refreshClusterObjects(for: cluster)
+        }
+    }
+
+    /// Re-read the selected cluster's nodes, pods and Services without the
+    /// loading state `loadClusterDetail` shows, so the open tab doesn't flash.
+    /// Probes and DNS lookups are redone only when the LoadBalancer Services change.
+    private func refreshClusterObjects(for cluster: KindCluster) async {
+        guard let current = clusterDetail, current.cluster.name == cluster.name,
+              !current.loading, current.error == nil else { return }
+        let kube = KubeClient(kubeconfigPath: cluster.kubeconfigPath)
+        async let nodesTask = kube.listNodes()
+        async let podsTask = kube.listPods()
+        async let servicesTask = kube.listServices()
+        guard let nodes = try? await nodesTask,
+              let pods = try? await podsTask,
+              let services = try? await servicesTask else { return }
+        // The selection may have moved while kubectl ran.
+        guard var detail = clusterDetail, detail.cluster.name == cluster.name, !detail.loading else { return }
+        let lbChanged = detail.services.filter(\.isLoadBalancer) != services.filter(\.isLoadBalancer)
+        guard detail.nodes != nodes || detail.pods != pods || detail.services != services else { return }
+        detail.nodes = nodes
+        detail.pods = pods
+        detail.services = services
+        clusterDetail = detail
+        if lbChanged {
+            probeLoadBalancers(for: cluster)
+            await refreshDNSRecords()
+            resolveDNSNames(for: cluster)
         }
     }
 
