@@ -45,6 +45,9 @@ struct MarinaConfig: Sendable, Hashable, Decodable {
             /// ExternalDNS `--fqdn-template` relative to `<cluster>.<domain>`
             /// (marina 0.2.2+). nil means marina's default `{{.Name}}.{{.Namespace}}`.
             let nameTemplate: String?
+            /// The one-label alias template (marina 0.3.20+). nil means marina's
+            /// default `{{.Name}}-{{.Namespace}}`; "" turns aliases off.
+            let aliasTemplate: String?
             /// Whether ExternalDNS also publishes Ingress hosts (`--source=ingress`,
             /// marina 0.3.0+). nil means off — marina's default since 0.3.0.
             let ingress: Bool?

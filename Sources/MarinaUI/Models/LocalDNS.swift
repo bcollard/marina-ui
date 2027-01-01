@@ -13,6 +13,8 @@ struct LocalDNSRecord: Sendable, Hashable, Decodable, Identifiable {
 enum DNSNameSource: Sendable, Hashable {
     /// The Service's `external-dns.kubernetes.io/hostname` annotation.
     case annotation
+    /// `network.dns.aliasTemplate`: one label, covered by the cluster wildcard.
+    case alias
     /// `network.dns.nameTemplate` under the cluster zone.
     case automatic
     /// Published by something else on the same VIP — an Ingress host on an
@@ -99,6 +101,21 @@ struct ExternalDNSInfo: Sendable, Hashable {
     let state: ExternalDNSState
     /// Whether it runs `--source=ingress`. nil when it isn't installed.
     let publishesIngress: Bool?
+    /// Whether it publishes the one-label alias (a second `--fqdn-template`,
+    /// marina 0.3.20+). nil when it isn't installed.
+    var publishesAlias: Bool? = nil
+}
+
+/// cert-manager in a cluster, as the Service TLS section needs it: only it can
+/// issue certificates for names the cluster wildcard does not cover.
+enum CertManagerState: Sendable, Hashable {
+    /// No cert-manager CRDs.
+    case absent
+    /// cert-manager runs, but marina's ClusterIssuer `marina-ca` is missing
+    /// (`marina ca attach` creates it).
+    case noIssuer
+    /// cert-manager and the `marina-ca` ClusterIssuer.
+    case ready
 }
 
 /// Whether macOS's own resolver — the path curl and browsers take — answers

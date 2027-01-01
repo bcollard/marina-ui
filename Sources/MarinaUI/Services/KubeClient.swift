@@ -66,7 +66,8 @@ struct KubeClient: Sendable {
               let dep = try? JSONDecoder().decode(KubeDeployment.self, from: data)
         else { return nil }
         return ExternalDNSInfo(state: dep.isReady ? .ready : .notReady,
-                               publishesIngress: dep.containerArgs.contains("--source=ingress"))
+                               publishesIngress: dep.containerArgs.contains("--source=ingress"),
+                               publishesAlias: dep.containerArgs.filter { $0.hasPrefix("--fqdn-template=") }.count > 1)
     }
 
     /// Creation timestamp of the kube-system namespace — a reliable proxy for
@@ -220,6 +221,17 @@ struct KubeClient: Sendable {
         } catch {
             throw KubeError.decode(error.localizedDescription)
         }
+    }
+
+    /// cert-manager and marina's `marina-ca` ClusterIssuer. nil when kubectl
+    /// fails for another reason (API server unreachable).
+    func certManager() async -> CertManagerState? {
+        let args = baseArgs(["get", "clusterissuers.cert-manager.io", "marina-ca", "-o", "name"])
+        guard let result = try? await ProcessRunner.run("kubectl", args) else { return nil }
+        if result.ok { return .ready }
+        if result.stderr.contains("the server doesn't have a resource type") { return .absent }
+        if result.stderr.contains("NotFound") { return .noIssuer }
+        return nil
     }
 
     /// `kubectl annotate --overwrite` one object.

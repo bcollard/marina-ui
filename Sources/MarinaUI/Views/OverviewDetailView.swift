@@ -194,7 +194,7 @@ struct OverviewDetailView: View {
             spacing: 12
         ) {
             ForEach(clusters) { c in
-                ClusterCard(cluster: c) {
+                ClusterCard(cluster: c, apiServer: model.apiServer(for: c)) {
                     model.selection = .cluster(name: c.name)
                 }
             }
@@ -515,6 +515,9 @@ struct OverviewDetailView: View {
 
 private struct ClusterCard: View {
     let cluster: KindCluster
+    /// `host:port` from the cluster's kubeconfig; the port already says which
+    /// cluster number it is (700N), so no separate "num" label.
+    let apiServer: String
     let action: () -> Void
     @State private var hovering = false
 
@@ -531,8 +534,11 @@ private struct ClusterCard: View {
                         .font(.caption)
                 }
                 HStack(spacing: 6) {
-                    pill("num \(cluster.num)")
-                    pill("api :\(cluster.apiPort)")
+                    Text("API").font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: apiServer)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                    CopyIconButton(text: "https://\(apiServer)", help: "Copy https://\(apiServer)")
                 }
                 Text(cluster.kubeconfigPath)
                     .font(.caption2.monospaced())

@@ -229,14 +229,53 @@ final class AppModel {
     /// cluster zone. nil when the template uses fields we can't render here
     /// (`.Labels`, `.Annotations`) — then no name is singled out.
     func automaticName(for service: KubeService, in clusterName: String) -> String? {
+        render(config?.network?.dns?.nameTemplate ?? "{{.Name}}.{{.Namespace}}", for: service, in: clusterName)
+    }
+
+    /// The alias template marina publishes with (marina 0.3.20+, on unless set
+    /// to ""). nil when off or marina predates it.
+    var aliasTemplate: String? {
+        guard let v = marinaVersion.map(UpdateChecker.cleanVersion),
+              !UpdateChecker.isNewer("0.3.20", than: v) else { return nil }
+        let t = config?.network?.dns?.aliasTemplate ?? "{{.Name}}-{{.Namespace}}"
+        return t.trimmingCharacters(in: .whitespaces).isEmpty ? nil : t
+    }
+
+    /// The one-label alias a Service gets (`<svc>-<ns>.<cluster>.<domain>` by
+    /// default), which the cluster wildcard covers. nil when aliases are off.
+    func aliasName(for service: KubeService, in clusterName: String) -> String? {
+        aliasTemplate.flatMap { render($0, for: service, in: clusterName) }
+    }
+
+    private func render(_ template: String, for service: KubeService, in clusterName: String) -> String? {
         guard let zone = dnsZone(for: clusterName) else { return nil }
-        var name = config?.network?.dns?.nameTemplate ?? "{{.Name}}.{{.Namespace}}"
+        var name = template
         for (field, value) in [("Name", service.metadata.name),
                                ("Namespace", service.metadata.namespace ?? "default")] {
             name = name.replacingOccurrences(of: "{{.\(field)}}", with: value)
                 .replacingOccurrences(of: "{{ .\(field) }}", with: value)
         }
         return name.contains("{{") ? nil : "\(name).\(zone)"
+    }
+
+    /// API server address (`host:port`) per cluster, from its kubeconfig.
+    var apiServers: [String: String] = [:]
+
+    /// What the sidebar and the Overview show as the cluster's API address.
+    func apiServer(for cluster: KindCluster) -> String {
+        apiServers[cluster.name] ?? ":\(cluster.apiPort)"
+    }
+
+    private func refreshAPIServers() {
+        var out: [String: String] = [:]
+        for c in clusters {
+            guard let text = try? String(contentsOfFile: c.kubeconfigPath, encoding: .utf8),
+                  let line = text.split(separator: "\n").first(where: { $0.contains("server:") })
+            else { continue }
+            let url = line.split(separator: " ").last.map(String.init) ?? ""
+            out[c.name] = url.replacingOccurrences(of: "https://", with: "")
+        }
+        apiServers = out
     }
 
     /// Names that point at one of this Service's VIPs, in its cluster zone or
@@ -251,8 +290,9 @@ final class AppModel {
         let ips = Set(service.externalIPs)
         let annotated = Set(service.hostnameAnnotation)
         let automatic = automaticName(for: service, in: clusterName)
+        let alias = aliasName(for: service, in: clusterName)
         func rank(_ name: String) -> Int {
-            annotated.contains(name) ? 0 : name == automatic ? 2 : 1
+            annotated.contains(name) ? 0 : name == alias ? 1 : name == automatic ? 3 : 2
         }
         return dnsRecords
             .filter { rec in ips.contains(rec.ip) && zones.contains { rec.name.hasSuffix("." + $0) } }
@@ -265,6 +305,7 @@ final class AppModel {
     /// Where a published name comes from, for the Services tab.
     func dnsNameSource(_ name: String, for service: KubeService, in clusterName: String) -> DNSNameSource {
         if service.hostnameAnnotation.contains(name) { return .annotation }
+        if name == aliasName(for: service, in: clusterName) { return .alias }
         if name == automaticName(for: service, in: clusterName) { return .automatic }
         return .sharedVIP
     }
@@ -426,6 +467,9 @@ final class AppModel {
         /// Whether that ExternalDNS runs `--source=ingress`; nil when unknown.
         var externalDNSIngress: Bool? = nil
         var serverVersion: String? = nil
+        /// Whether ExternalDNS publishes the alias; nil when unknown.
+        var externalDNSAlias: Bool? = nil
+        var certManager: CertManagerState? = nil
         var loading: Bool = true
         var error: String? = nil
     }
@@ -844,6 +888,7 @@ final class AppModel {
         pruneCreationTimes()
         refreshCreationTimes()
         refreshClusterLabels()
+        refreshAPIServers()
     }
 
     /// Read kubectl's current-context from the default kubeconfig. Nil when
@@ -1194,9 +1239,10 @@ final class AppModel {
         guard let zone = dnsZone(for: clusterName) else { return nil }
         let ips = Set(service.externalIPs)
         let taken = { (name: String) in (self.dnsRecords ?? []).contains { $0.name == name && !ips.contains($0.ip) } }
-        let plain = "\(service.metadata.name).\(zone)"
-        if !taken(plain) { return plain }
-        return "\(service.metadata.name)-\(service.metadata.namespace ?? "default").\(zone)"
+        let flat = aliasName(for: service, in: clusterName)
+            ?? "\(service.metadata.name)-\(service.metadata.namespace ?? "default").\(zone)"
+        if !taken(flat) { return flat }
+        return "\(service.metadata.name).\(zone)"
     }
 
     /// Add `name` to the Service's external-dns.kubernetes.io/hostname
@@ -1263,6 +1309,7 @@ final class AppModel {
             let dnsOn = localDNS?.enabled == true
             async let externalDNSTask: ExternalDNSInfo? = dnsOn ? kube.externalDNS() : nil
             async let recordsTask: Void = refreshDNSRecords()
+            async let certManagerTask = kube.certManager()
             let nodes = try await nodesTask
             let pods = try await podsTask
             let services = try await servicesTask
@@ -1270,6 +1317,7 @@ final class AppModel {
             let version = await versionTask
             let externalDNS = await externalDNSTask
             await recordsTask
+            let certManager = await certManagerTask
             clusterDetail = ClusterDetail(
                 cluster: cluster,
                 nodes: nodes,
@@ -1279,6 +1327,8 @@ final class AppModel {
                 externalDNS: externalDNS?.state,
                 externalDNSIngress: externalDNS?.publishesIngress,
                 serverVersion: version,
+                externalDNSAlias: externalDNS?.publishesAlias,
+                certManager: certManager,
                 loading: false,
                 error: nil
             )
