@@ -200,3 +200,65 @@ struct PortScheme: Equatable {
         }
     }
 }
+
+/// How an HTTPS check reads, in words: "Trusted", "Wrong name"…
+extension HTTPSResult {
+    var title: String {
+        switch verdict {
+        case .trusted: return "Trusted"
+        case .nameMismatch: return "Wrong name"
+        case .untrusted: return "Not trusted"
+        case .noTLS: return "No TLS"
+        case .unreachable: return "No answer"
+        }
+    }
+
+    var color: Color { verdict == .trusted ? .green : (verdict == .unreachable ? .secondary : .orange) }
+
+    var symbol: String {
+        switch verdict {
+        case .trusted: return "lock.fill"
+        case .nameMismatch, .untrusted: return "lock.slash"
+        case .noTLS: return "lock.open"
+        case .unreachable: return "questionmark.circle"
+        }
+    }
+
+    /// "Let's Encrypt R11 · expires 2027-03-02", or who signed it.
+    var issuerLine: String? {
+        var parts: [String] = []
+        if let issuer { parts.append(root.map { "\(issuer), \($0)" } ?? issuer) } else if subject != nil { parts.append("self-signed") }
+        if let notAfter {
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+            parts.append("expires \(f.string(from: notAfter))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    func help(host: String, port: Int) -> String {
+        var lines = ["https://\(host):\(port) — \(title)"]
+        if let subject { lines.append("Certificate: \(subject)") }
+        if let issuerLine { lines.append("Issued by: \(issuerLine)") }
+        if let reason { lines.append(reason) }
+        if verdict == .nameMismatch { lines.append("The Mac trusts this certificate, but not for \(host).") }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// A small lock after a name: the HTTPS check of that name.
+struct HTTPSBadge: View {
+    let result: HTTPSResult?
+    let host: String
+    let port: Int
+
+    var body: some View {
+        if let result {
+            Image(systemName: result.symbol)
+                .font(.caption)
+                .foregroundStyle(result.color)
+                .help(result.help(host: host, port: port))
+        } else {
+            ProgressView().controlSize(.mini).help("Checking HTTPS on \(host):\(port)…")
+        }
+    }
+}

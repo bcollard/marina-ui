@@ -223,6 +223,22 @@ struct KubeClient: Sendable {
         }
     }
 
+    /// Gateways, HTTPRoutes and GatewayClasses. nil when the cluster has no
+    /// Gateway API CRDs (or kubectl fails).
+    func gatewayAPI() async -> GatewayAPISnapshot? {
+        guard let gateways = try? await getList("gateways.gateway.networking.k8s.io", as: KubeGateway.self, allNamespaces: true)
+        else { return nil }
+        async let routes = try? getList("httproutes.gateway.networking.k8s.io", as: KubeHTTPRoute.self, allNamespaces: true)
+        async let classes = try? getList("gatewayclasses.gateway.networking.k8s.io", as: NameOnly.self)
+        return GatewayAPISnapshot(gateways: gateways, routes: await routes ?? [],
+                                  classes: (await classes ?? []).map(\.metadata.name).sorted())
+    }
+
+    private struct NameOnly: Decodable, Sendable {
+        struct Meta: Decodable, Sendable { let name: String }
+        let metadata: Meta
+    }
+
     /// cert-manager and marina's `marina-ca` ClusterIssuer. nil when kubectl
     /// fails for another reason (API server unreachable).
     func certManager() async -> CertManagerState? {

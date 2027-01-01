@@ -57,10 +57,10 @@ struct ClusterDetailView: View {
                     case .info:
                         summaryCards
                         if let zone = model.dnsZone(for: cluster.name) {
+                            localDNSCard(zone: zone)
                             if let ca = model.localCA, ca.enabled {
                                 clusterTLSCard(ca, zone: zone)
                             }
-                            localDNSCard(zone: zone)
                         }
                     case .workloads:
                         WorkloadsTabView(cluster: cluster)
@@ -761,7 +761,7 @@ extension ClusterDetailView {
     /// cert-manager for the names it doesn't. Per-Service status is in the
     /// Services tab.
     func clusterTLSCard(_ ca: LocalCAStatus, zone: String) -> some View {
-        GroupBox("TLS") {
+        GroupBox("marina local CA") {
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Cluster wildcard").font(.callout.weight(.semibold))

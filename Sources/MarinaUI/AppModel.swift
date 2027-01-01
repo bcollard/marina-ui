@@ -470,6 +470,8 @@ final class AppModel {
         /// Whether ExternalDNS publishes the alias; nil when unknown.
         var externalDNSAlias: Bool? = nil
         var certManager: CertManagerState? = nil
+        /// nil when the cluster has no Gateway API CRDs.
+        var gatewayAPI: GatewayAPISnapshot? = nil
         var loading: Bool = true
         var error: String? = nil
     }
@@ -652,12 +654,18 @@ final class AppModel {
         async let nodesTask = kube.listNodes()
         async let podsTask = kube.listPods()
         async let servicesTask = kube.listServices()
+        async let gatewayTask: GatewayAPISnapshot? = current.gatewayAPI == nil ? nil : kube.gatewayAPI()
         guard let nodes = try? await nodesTask,
               let pods = try? await podsTask,
               let services = try? await servicesTask else { return }
         // The selection may have moved while kubectl ran.
         guard var detail = clusterDetail, detail.cluster.name == cluster.name, !detail.loading else { return }
         let lbChanged = detail.services.filter(\.isLoadBalancer) != services.filter(\.isLoadBalancer)
+        if let gw = await gatewayTask, gw != detail.gatewayAPI {
+            detail.gatewayAPI = gw
+            clusterDetail = detail
+            probeHTTPS(for: cluster)
+        }
         guard detail.nodes != nodes || detail.pods != pods || detail.services != services else { return }
         detail.nodes = nodes
         detail.pods = pods
@@ -667,6 +675,7 @@ final class AppModel {
             probeLoadBalancers(for: cluster)
             await refreshDNSRecords()
             resolveDNSNames(for: cluster)
+            probeHTTPS(for: cluster)
         }
     }
 
@@ -1093,6 +1102,59 @@ final class AppModel {
         }
     }
 
+    /// HTTPS results per cluster, keyed "host:port".
+    var httpsResults: [String: [String: HTTPSResult]] = [:]
+    private var httpsTask: Task<Void, Never>?
+
+    /// What to check for HTTPS: every published name (else the IP) of every
+    /// LoadBalancer Service, on each port that says it speaks HTTPS; and every
+    /// HTTPRoute hostname on its Gateway's HTTPS listeners.
+    func httpsTargets(for cluster: KindCluster) -> [(host: String, port: Int)] {
+        guard let detail = clusterDetail, detail.cluster.name == cluster.name else { return [] }
+        var out: [(String, Int)] = []
+        for svc in detail.services where svc.isLoadBalancer {
+            let ports = (svc.spec.ports ?? []).filter { PortScheme.infer($0)?.name == "https" }.map(\.port)
+            guard !ports.isEmpty else { continue }
+            let names = dnsNames(for: svc, in: cluster.name).map(\.name)
+            for host in names.isEmpty ? svc.externalIPs : names {
+                for p in ports { out.append((host, p)) }
+            }
+        }
+        if let gw = detail.gatewayAPI {
+            for g in gw.gateways {
+                let https = g.spec.listeners.filter { $0.protocol.uppercased() == "HTTPS" }
+                for l in https {
+                    for r in gw.routes(of: g) {
+                        for h in r.spec.hostnames ?? [] where WildcardCoverage.matches(h, listener: l.hostname) {
+                            out.append((h, l.port))
+                        }
+                    }
+                }
+            }
+        }
+        var seen = Set<String>()
+        return out.filter { seen.insert("\($0.0):\($0.1)").inserted }
+    }
+
+    func probeHTTPS(for cluster: KindCluster) {
+        let targets = httpsTargets(for: cluster)
+        let name = cluster.name
+        httpsTask?.cancel()
+        guard !targets.isEmpty else { httpsResults[name] = [:]; return }
+        httpsTask = Task { [weak self] in
+            let results = await withTaskGroup(of: (String, HTTPSResult).self) { group -> [String: HTTPSResult] in
+                for t in targets {
+                    group.addTask { ("\(t.host):\(t.port)", await HTTPSProbe.probe(host: t.host, port: t.port)) }
+                }
+                var out: [String: HTTPSResult] = [:]
+                for await (k, v) in group { out[k] = v }
+                return out
+            }
+            guard !Task.isCancelled else { return }
+            self?.httpsResults[name] = results
+        }
+    }
+
     /// Probe TCP reachability for every (LB IP, TCP port) on the cluster's
     /// LoadBalancer services. Runs in the background; cancels any previous batch.
     func probeLoadBalancers(for cluster: KindCluster) {
@@ -1274,6 +1336,7 @@ final class AppModel {
                     if self.clusterDetail?.cluster.name == cluster.name {
                         self.probeLoadBalancers(for: cluster)
                         self.resolveDNSNames(for: cluster)
+                        self.probeHTTPS(for: cluster)
                     }
                     break
                 }
@@ -1322,6 +1385,7 @@ final class AppModel {
             async let externalDNSTask: ExternalDNSInfo? = dnsOn ? kube.externalDNS() : nil
             async let recordsTask: Void = refreshDNSRecords()
             async let certManagerTask = kube.certManager()
+            async let gatewayTask = kube.gatewayAPI()
             let nodes = try await nodesTask
             let pods = try await podsTask
             let services = try await servicesTask
@@ -1330,6 +1394,7 @@ final class AppModel {
             let externalDNS = await externalDNSTask
             await recordsTask
             let certManager = await certManagerTask
+            let gatewayAPI = await gatewayTask
             clusterDetail = ClusterDetail(
                 cluster: cluster,
                 nodes: nodes,
@@ -1341,11 +1406,13 @@ final class AppModel {
                 serverVersion: version,
                 externalDNSAlias: externalDNS?.publishesAlias,
                 certManager: certManager,
+                gatewayAPI: gatewayAPI,
                 loading: false,
                 error: nil
             )
             probeLoadBalancers(for: cluster)
             resolveDNSNames(for: cluster)
+            probeHTTPS(for: cluster)
         } catch {
             clusterDetail = ClusterDetail(
                 cluster: cluster,
