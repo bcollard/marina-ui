@@ -52,7 +52,7 @@ struct OverviewDetailView: View {
                     hostMountsSection(mounts)
                 }
                 if let rec = model.logRecords.last(where: { $0.scope.showsOnOverview }) {
-                    LogConsoleView(title: "Last action", text: rec.text, maxHeight: 200)
+                    ActionLogView(text: rec.text, maxHeight: 200)
                 }
             }
             .padding(24)

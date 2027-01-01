@@ -32,7 +32,7 @@ struct ContainerDetailView: View {
                 if !container.mountDetails.isEmpty || !container.mounts.isEmpty { mountsCard }
                 logsCard
                 if let rec = model.latestLog(for: .container(container.id)) {
-                    LogConsoleView(title: "Last action", text: rec.text, maxHeight: 160)
+                    ActionLogView(text: rec.text, maxHeight: 160)
                 }
             }
             .padding(20)

@@ -173,6 +173,14 @@ private struct ServiceRow: View {
     private var ips: [String] { service.externalIPs }
     private var ports: [KubeService.Port] { service.spec.ports ?? [] }
     private var names: [LocalDNSRecord] { model.dnsNames(for: service, in: cluster.name) }
+    /// Names added from this row that ExternalDNS hasn't published yet.
+    private var pendingNames: [String] {
+        let published = Set(names.map(\.name))
+        let suggested = model.suggestedTLSName(for: service, in: cluster.name)
+        return model.pendingHostnames
+            .filter { !published.contains($0) && ($0 == suggested || service.hostnameAnnotation.contains($0)) }
+            .sorted()
+    }
     private var caEnabled: Bool { model.localCA?.enabled == true && model.dnsZone(for: cluster.name) != nil }
     /// The port a name links to: the first one that says it speaks HTTP(S).
     private var webPort: (port: KubeService.Port, scheme: PortScheme)? {
@@ -224,6 +232,15 @@ private struct ServiceRow: View {
             if ips.isEmpty {
                 Text("Waiting for MetalLB to assign an IP…").font(.caption).foregroundStyle(.orange)
             } else {
+                ForEach(pendingNames, id: \.self) { name in
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(verbatim: name)
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Text("publishing, about 15 s").font(.caption).foregroundStyle(.tertiary)
+                    }
+                }
                 ForEach(names) { rec in nameLine(rec) }
                 if names.isEmpty, let message = emptyNamesText {
                     Text(message).font(.caption).foregroundStyle(.secondary)
@@ -313,6 +330,12 @@ private struct ServiceRow: View {
                         .buttonStyle(.link)
                         .font(.caption)
                         .help("This cluster has no wildcard certificate yet: issue it from the Overview tab.")
+                } else if let pending = pendingNames.first {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("Publishing…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .help("\(pending) is in the Service's annotation; ExternalDNS publishes it within ~15 s.")
                 } else if let name = model.suggestedTLSName(for: service, in: cluster.name), !ips.isEmpty {
                     let zone = model.dnsZone(for: cluster.name) ?? ""
                     Button("Add \(name.hasSuffix("." + zone) ? String(name.dropLast(zone.count + 1)) : name)") {

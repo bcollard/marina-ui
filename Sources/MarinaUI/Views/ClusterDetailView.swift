@@ -78,11 +78,7 @@ struct ClusterDetailView: View {
                         metricsTabBody
                     }
                     if let rec = model.latestLog(for: logScope) {
-                        LogConsoleView(
-                            title: "Last action log",
-                            text: rec.text,
-                            maxHeight: 180
-                        )
+                        ActionLogView(text: rec.text, maxHeight: 180)
                     }
                 }
                 .padding(20)

@@ -1245,11 +1245,15 @@ final class AppModel {
         return "\(service.metadata.name).\(zone)"
     }
 
+    /// Names added from the Services tab that ExternalDNS hasn't published yet.
+    var pendingHostnames: Set<String> = []
+
     /// Add `name` to the Service's external-dns.kubernetes.io/hostname
     /// annotation (keeping the names already there). ExternalDNS publishes it
     /// within one sync (~15 s), so the zone is re-read twice after.
     func addHostname(_ name: String, to service: KubeService, in cluster: KindCluster) async {
         guard inFlightAction == nil else { return }
+        pendingHostnames.insert(name)
         let names = service.hostnameAnnotation.filter { $0 != name } + [name]
         let kube = KubeClient(kubeconfigPath: cluster.kubeconfigPath)
         await runAction("Adding \(name) to Service \(service.metadata.namespace ?? "default")/\(service.metadata.name)",
@@ -1259,14 +1263,22 @@ final class AppModel {
                                     key: "external-dns.kubernetes.io/hostname",
                                     value: names.joined(separator: ","))
         }
+        // ExternalDNS syncs every 15 s: re-read the zone every 3 s until the
+        // name shows up (or a minute passes), so the row updates as soon as it does.
         Task { [weak self] in
-            for delay in [20, 25] {
-                try? await Task.sleep(for: .seconds(delay))
-                await self?.refreshDNSRecords()
-                if let self, self.clusterDetail?.cluster.name == cluster.name {
-                    self.resolveDNSNames(for: cluster)
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .seconds(3))
+                guard let self else { return }
+                await self.refreshDNSRecords()
+                if (self.dnsRecords ?? []).contains(where: { $0.name == name }) {
+                    if self.clusterDetail?.cluster.name == cluster.name {
+                        self.probeLoadBalancers(for: cluster)
+                        self.resolveDNSNames(for: cluster)
+                    }
+                    break
                 }
             }
+            self?.pendingHostnames.remove(name)
         }
     }
 
