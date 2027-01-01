@@ -12,11 +12,13 @@ struct ContainerDetailView: View {
     @State private var showLogViewer = false
     @State private var pendingRemoval: [DockerContainer]?
 
-    /// Published ports are reachable from macOS at the VM's lima0 address.
-    /// Lima additionally mirrors them onto 127.0.0.1, but marina's
-    /// `network.disablePortMirroring` turns that off (it collides with other
-    /// Lima VMs), so lima0 is the one address that works either way.
-    private var hostAddress: String? { model.guestLima0IP }
+    /// Published ports are reachable from macOS at the VM's routed address
+    /// (marina 0.3.18+), else at its lima0 address. Lima may also mirror them
+    /// onto 127.0.0.1, but marina's `network.disablePortMirroring` turns that
+    /// off by default. The routed address is preferred: macOS Local Network
+    /// Privacy can block the lima0 IP for programs a browser or terminal starts,
+    /// and the lima0 IP can change when the VM restarts.
+    private var hostAddress: String? { model.routedAddress ?? model.guestLima0IP }
 
     var body: some View {
         ScrollView {
@@ -238,7 +240,7 @@ struct ContainerDetailView: View {
                     }
                 }
                 if hostAddress == nil, container.ports.contains(where: \.isPublished) {
-                    Text("The VM's lima0 address is unknown, so published ports can't be linked from here.")
+                    Text("The VM's address is unknown, so published ports can't be linked from here.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .padding(.top, 2)
@@ -248,7 +250,7 @@ struct ContainerDetailView: View {
         }
     }
 
-    /// A published TCP port gets an http:// link against the VM's lima0 IP.
+    /// A published TCP port gets an http:// link against the VM's address.
     /// We don't probe it — the container may well speak something other than
     /// HTTP — so the link is an affordance, not a claim of reachability.
     private func url(for port: DockerContainer.PortMapping) -> URL? {

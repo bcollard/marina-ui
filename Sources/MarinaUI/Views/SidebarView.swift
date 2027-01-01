@@ -576,6 +576,9 @@ private struct VMCard: View {
                             if let ip = model.guestLima0IP {
                                 metaRow("IP address (lima0)", ip)
                             }
+                            if let routed = model.routedAddress {
+                                metaRow("Routed address", routed)
+                            }
                         }
                     }
                 }
