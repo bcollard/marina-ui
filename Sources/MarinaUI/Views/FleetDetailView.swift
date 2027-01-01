@@ -138,7 +138,7 @@ struct FleetDetailView: View {
                     .font(.caption)
                     .foregroundStyle(m.ready ? Color.secondary : Color.orange)
                 Spacer()
-                Text("num \(m.num) · API :\(String(m.apiPort))")
+                Text(verbatim: "API \(model.apiServers[m.name] ?? ":\(m.apiPort)")")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
